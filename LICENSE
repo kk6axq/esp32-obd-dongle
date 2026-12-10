@@ -1,0 +1,17 @@
+This repository contains parts under different licences. Full texts are in
+LICENSES/.
+
+  hardware/                 CC-BY-SA-4.0       (PCB design files, enclosure)
+  firmware/leaf-tcu/        GPL-3.0-or-later   (ESPHome configuration and component)
+  firmware/obd-scanner/     MIT
+  docs/, README files       CC-BY-SA-4.0
+
+Third-party material and the notices that go with it:
+
+  firmware/leaf-tcu/NOTICE.md   Open Vehicle Monitoring System (MIT), ESPHome (GPLv3)
+  hardware/README.md            Seeed Studio OPL KiCad library (CC BY-SA 4.0)
+
+Copyright (c) 2026 Lukas Severinghaus, except where noted.
+
+Everything here is provided as is, without warranty of any kind; see the
+individual licence texts.

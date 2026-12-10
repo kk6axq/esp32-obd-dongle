@@ -1,0 +1,28 @@
+# --- KiCad ---
+*.lck
+*-backups/
+fp-info-cache
+*.kicad_prl
+*.bak
+hardware/pcb/production.zip
+
+# Third-party 3D models of unclear licence (see hardware/README.md)
+hardware/pcb/Footprints.pretty/*.step
+hardware/pcb/ESP32CAN.step
+
+# --- ESPHome / PlatformIO / ESP-IDF ---
+.esphome/
+.pio/
+.venv/
+secrets.yaml
+sdkconfig
+sdkconfig.old
+build/
+managed_components/
+
+# --- misc ---
+__pycache__/
+*.pyc
+*.log
+.claude/
+.DS_Store

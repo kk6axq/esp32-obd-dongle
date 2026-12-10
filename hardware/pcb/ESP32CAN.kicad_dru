@@ -1,0 +1,6 @@
+(version 1)
+
+(rule "Ignore board edge clearance for U5"
+    (constraint edge_clearance)
+    (condition "A.memberOfFootprint('U5') || B.memberOfFootprint('U5')")
+    (severity ignore))

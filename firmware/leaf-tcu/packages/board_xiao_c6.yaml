@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# =============================================================================
+#  ESP32CAN OBD-II dongle (custom PCB)  --  board package
+#
+#  Pin map read from the KiCad netlist of hardware/pcb/ESP32CAN.kicad_sch,
+#  see docs/pinout.md for the full table.
+#
+#  MCU      Seeed XIAO ESP32-C6 (U5): single-core RISC-V, 4 MB flash, no PSRAM
+#  Power    OBD pin 16 (+12 V, always on) -> AP63203 buck -> 3V3 pin of the XIAO
+#  EV-CAN   U3 TCAN330 on OBD 13 (H) / 12 (L):  TXD = D2 = GPIO2, RXD = D3 = GPIO21
+#           (configured in can_ev.yaml through the can_ev_*_pin substitutions)
+#  AUX CAN  U4 TCAN330 on OBD 6/14 (Car-CAN) or 11/3 (AV-CAN) via 0R links:
+#           TXD = D0 = GPIO0, RXD = D1 = GPIO1.  NOT USED YET: the pins are left
+#           unconfigured (TCAN330 TXD has an internal pull-up = recessive).
+#  LED      D1 on D7 = GPIO17, active high (300R to GND)
+#  XIAO     on-module: user LED GPIO15 (active low), BOOT button GPIO9,
+#           RF switch enable GPIO3 (low = on), antenna select GPIO14 (low = ceramic)
+#
+#  No display, no touch, no RTC on this board.
+# =============================================================================
+
+esp32:
+  board: esp32-c6-devkitc-1
+  variant: esp32c6
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+  # Logs over the XIAO's USB-C port (native USB-Serial-JTAG).
+  hardware_uart: USB_SERIAL_JTAG
+
+# Clock for packages/leaf_persist.yaml. There is no RTC chip here, so the time
+# comes from Home Assistant and then free-runs on the ESP's own clock. The
+# board is powered from the always-on OBD 12 V pin, so it normally keeps time
+# through the commute; after a reboot away from home "Leaf Last Seen" is not
+# stamped until HA has been seen again. The id is `rtc_time` because that is
+# what leaf_persist.yaml reads.
+time:
+  - platform: homeassistant
+    id: rtc_time
+
+output:
+  - platform: gpio
+    id: board_led_out
+    pin: GPIO17
+
+  # XIAO ESP32-C6 antenna switch: enable it and select the on-board ceramic
+  # antenna. For a U.FL antenna set `inverted: true` on GPIO14's pin (drives it high).
+  - platform: gpio
+    id: rf_switch_enable
+    pin:
+      number: GPIO3
+      inverted: true     # low = RF switch powered
+  - platform: gpio
+    id: rf_antenna_external
+    pin: GPIO14          # low = ceramic antenna, high = U.FL
+
+light:
+  # PCB LED D1. Driven by the main config (lit while the EV-CAN is awake).
+  - platform: binary
+    id: board_led
+    output: board_led_out
+    internal: true
+    restore_mode: ALWAYS_OFF
+
+esphome:
+  on_boot:
+    priority: 800        # before Wi-Fi starts
+    then:
+      - output.turn_on: rf_switch_enable      # inverted: drives GPIO3 low
+      - output.turn_off: rf_antenna_external  # GPIO14 low = ceramic antenna

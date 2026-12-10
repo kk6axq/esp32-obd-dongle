@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# =============================================================================
+#  Nissan Leaf (2015 AZE0) remote commands on EV-CAN
+# =============================================================================
+#
+#  Ported from OVMS v3 vehicle_nissanleaf.cpp (openvehicles/
+#  Open-Vehicle-Monitoring-System-3, master). Full reference with line
+#  numbers: docs/leaf-commands.md. Line numbers below are "cpp:NNNN".
+#
+#  OVMS path reproduced: xnl modelyear = 2015 (2013..2015 range), i.e.
+#    - wake: CommandWakeupAZE0()  cpp:2857-2868
+#        0x679 DLC1 [00], then 0x5C0 DLC8 [00 x8], back to back, EV-CAN
+#        no EV-system-activation-request GPIO for model year >= 2013
+#    - command: SendCommand()  cpp:2150-2246
+#        model year < 2016 -> EV-CAN (CAN1), 0x56E, DLC 1, data[0] only
+#    - repeat: RemoteCommandTimer()  cpp:2251-2293
+#        24 frames (REMOTE_COMMAND_REPEAT_COUNT, h:67), 100 ms apart,
+#        first one 100 ms after the wake frames (FreeRTOS auto-reload timer)
+#    - climate start only: CcDisableTimer() cpp:2295-2299 sends 0x56E [46]
+#        once, 1000 ms after the 23rd command frame
+#
+#  Controls exposed to HA: three buttons, nothing else. That is deliberate so
+#  automations have no sliders to get wrong. Safety left in place:
+#    - 30 s rate limit across Start Climate / Start Charge (OVMS has none; a
+#      new OVMS command simply replaces a running one). Stop Climate is exempt
+#      so a running session can always be cancelled. Longest sequence ~3.3 s.
+#    - the controller is put in NORMAL mode if it is not already (it boots
+#      NORMAL, see can_ev.yaml), so a command never silently does nothing.
+#
+#  Field notes (2026-10-10, car off, plugged in, bus asleep):
+#    - the wake pair alone makes the VCM blink the charge lights and go back
+#      to sleep without broadcasting anything; it is not a status query.
+#    - wake + 0x56E [4E] starts climate and the EV-CAN comes up with it.
+#
+#  Charge STOP is intentionally absent: OVMS stops charging by injecting
+#  modified 0x1DB frames (cpp:1132-1142, 2224-2235), which is out of scope.
+# =============================================================================
+
+globals:
+  - id: last_command_millis
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: leaf_cmd_ok
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+button:
+  - platform: template
+    id: btn_leaf_start_climate
+    name: "Leaf Start Climate"
+    icon: mdi:fan
+    on_press:
+      - script.execute: leaf_start_climate
+
+  - platform: template
+    id: btn_leaf_stop_climate
+    name: "Leaf Stop Climate"
+    icon: mdi:fan-off
+    on_press:
+      - script.execute: leaf_stop_climate
+
+  - platform: template
+    id: btn_leaf_start_charge
+    name: "Leaf Start Charge"
+    icon: mdi:ev-station
+    on_press:
+      - script.execute: leaf_start_charge
+
+script:
+  # Shared pre-flight: make sure we can transmit; apply the rate limit unless
+  # exempt. Returns through the global so the callers stay simple.
+  - id: leaf_cmd_prepare
+    mode: single
+    parameters:
+      name: string
+      rate_limited: bool
+    then:
+      - lambda: |-
+          id(leaf_cmd_ok) = false;
+          if (id(can_ev).is_listen_only()) {
+            ESP_LOGI("leaf_cmd", "%s: switching CAN to NORMAL mode for transmit", name.c_str());
+            if (!id(can_ev).set_mode_listen_only(false)) {
+              ESP_LOGE("leaf_cmd", "%s: could not leave listen-only mode", name.c_str());
+              return;
+            }
+          }
+          const uint32_t now = millis();
+          if (rate_limited && id(last_command_millis) != 0 && (now - id(last_command_millis)) < 30000) {
+            ESP_LOGW("leaf_cmd", "%s refused: rate limit, last command %u ms ago", name.c_str(),
+                     (unsigned) (now - id(last_command_millis)));
+            return;
+          }
+          id(last_command_millis) = (now == 0) ? 1 : now;
+          id(leaf_cmd_ok) = true;
+
+  # Wake pair, CommandWakeupAZE0 cpp:2864-2865
+  - id: leaf_cmd_wake
+    mode: single
+    then:
+      - canbus.send:
+          canbus_id: can_ev
+          can_id: 0x679
+          data: [0x00]
+      - canbus.send:
+          canbus_id: can_ev
+          can_id: 0x5C0
+          data: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+
+  # ---------------------------------------------------------------------------
+  # Climate start: OVMS ENABLE_CLIMATE_CONTROL, data[0] = 0x4E (cpp:2174-2181)
+  # Total ~3.3 s. The car picks heat or cool itself from the HVAC set point.
+  # ---------------------------------------------------------------------------
+  - id: leaf_start_climate
+    mode: single
+    then:
+      - script.execute:
+          id: leaf_cmd_prepare
+          name: "Start Climate"
+          rate_limited: true
+      - script.wait: leaf_cmd_prepare
+      - if:
+          condition:
+            lambda: 'return id(leaf_cmd_ok);'
+          then:
+            - logger.log:
+                level: INFO
+                tag: leaf_cmd
+                format: "Start Climate: AZE0 wake + 24x 0x56E [4E] + 0x56E [46]"
+            - script.execute: leaf_cmd_wake
+            - script.wait: leaf_cmd_wake
+            # 24 command frames, 100 ms apart, RemoteCommandTimer cpp:2263-2269
+            - repeat:
+                count: 24
+                then:
+                  - delay: 100ms
+                  - canbus.send:
+                      canbus_id: can_ev
+                      can_id: 0x56E
+                      data: [0x4E]
+            # OVMS starts the 1000 ms CC-disable timer after the 23rd frame
+            # (cpp:2270-2273). 100 ms already elapsed before the 24th frame,
+            # so wait 900 ms more here.
+            - delay: 900ms
+            # AUTO_DISABLE_CLIMATE_CONTROL, data[0] = 0x46 (cpp:2196-2202)
+            - canbus.send:
+                canbus_id: can_ev
+                can_id: 0x56E
+                data: [0x46]
+            - logger.log:
+                level: INFO
+                tag: leaf_cmd
+                format: "Start Climate: sequence complete"
+
+  # ---------------------------------------------------------------------------
+  # Climate stop: OVMS DISABLE_CLIMATE_CONTROL, data[0] = 0x56 (cpp:2182-2188)
+  # Total ~2.4 s. OVMS sends no 0x46 after this one. Not rate limited.
+  # ---------------------------------------------------------------------------
+  - id: leaf_stop_climate
+    mode: single
+    then:
+      - script.execute:
+          id: leaf_cmd_prepare
+          name: "Stop Climate"
+          rate_limited: false
+      - script.wait: leaf_cmd_prepare
+      - if:
+          condition:
+            lambda: 'return id(leaf_cmd_ok);'
+          then:
+            - logger.log:
+                level: INFO
+                tag: leaf_cmd
+                format: "Stop Climate: AZE0 wake + 24x 0x56E [56]"
+            - script.execute: leaf_cmd_wake
+            - script.wait: leaf_cmd_wake
+            - repeat:
+                count: 24
+                then:
+                  - delay: 100ms
+                  - canbus.send:
+                      canbus_id: can_ev
+                      can_id: 0x56E
+                      data: [0x56]
+            - logger.log:
+                level: INFO
+                tag: leaf_cmd
+                format: "Stop Climate: sequence complete"
+
+  # ---------------------------------------------------------------------------
+  # Charge start: OVMS START_CHARGING, data[0] = 0x66 (cpp:2189-2195)
+  # Total ~2.4 s. OVMS does NOT check plug state for a manual start
+  # (cpp:2971-2976); only its auto-charge logic requires the pilot
+  # (cpp:2623, 2667). No plug gate is applied here either.
+  # ---------------------------------------------------------------------------
+  - id: leaf_start_charge
+    mode: single
+    then:
+      - script.execute:
+          id: leaf_cmd_prepare
+          name: "Start Charge"
+          rate_limited: true
+      - script.wait: leaf_cmd_prepare
+      - if:
+          condition:
+            lambda: 'return id(leaf_cmd_ok);'
+          then:
+            - logger.log:
+                level: INFO
+                tag: leaf_cmd
+                format: "Start Charge: AZE0 wake + 24x 0x56E [66]"
+            - script.execute: leaf_cmd_wake
+            - script.wait: leaf_cmd_wake
+            - repeat:
+                count: 24
+                then:
+                  - delay: 100ms
+                  - canbus.send:
+                      canbus_id: can_ev
+                      can_id: 0x56E
+                      data: [0x66]
+            - logger.log:
+                level: INFO
+                tag: leaf_cmd
+                format: "Start Charge: sequence complete"

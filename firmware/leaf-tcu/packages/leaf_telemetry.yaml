@@ -1,0 +1,1100 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# =============================================================================
+# Nissan Leaf EV-CAN telemetry package (target: 2015 Leaf, AZE0, 24 kWh)
+#
+# Every decode below is ported from OVMS3:
+#   vehicle/OVMS.V3/components/vehicle_nissanleaf/src/vehicle_nissanleaf.cpp
+#   (openvehicles/Open-Vehicle-Monitoring-System-3, master)
+#   OvmsVehicleNissanLeaf::IncomingFrameCan1()  lines 1093-1959  ("can1" = EV-CAN)
+#   OvmsVehicleNissanLeaf::vehicle_nissanleaf_charger_status()  lines 489-622
+# Line references in comments ("OVMS L1132-1230") point into that file.
+#
+# OVMS variant switches and the values hard-wired here:
+#   cfg_ze1           = false   (ZE1 = 2018+ 40/62 kWh; AZE0 path used)
+#   xnl.modelyear     = 2015    (selects the 2013..2015 climate branch, heater frames enabled)
+#   m_AZE0_charger    = true    (0x390 charger frame; set by OVMS when 0x390 is seen)
+#   m_ZE0_charger     = false   (0x380 / 0x5BF are ZE0-only and not handled here)
+#   xnl.soc.newcar    = false   (main SOC = instrument cluster SOC from 0x1DB)
+#   xnl.soh.newcar    = false   (main SOH = 0x5BC SOH)
+#   xnl.maxGids       = 281     (GEN_1_NEW_CAR_GIDS; 30 kWh car: 356 = GEN_1_30_NEW_CAR_GIDS)
+#   xnl.speeddivisor  = 98.0    (DEFAULT_SPEED_DIVISOR)
+#   xnl.cabintempoffset = 0.0   (DEFAULT_CABINTEMP_OFFSET)
+#   GEN_1_WH_PER_GID  = 80
+#
+# Requires: canbus component with id `can_ev` (EV-CAN, 500 kbps, 11-bit)
+# defined in the main config. This package only extends it with on_frame triggers.
+#
+# Note: ESPHome's canbus component logs every received frame at DEBUG level.
+# With EV-CAN traffic (hundreds of frames/s) set `logger: logs: canbus: INFO`
+# (or a global level of INFO) in the main config.
+# =============================================================================
+
+globals:
+  # ---- bus activity ---------------------------------------------------------
+  - id: leaf_bus_wake_millis
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: leaf_bus_wake_rx
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: leaf_last_frame_millis
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # ---- cross-frame state that OVMS keeps in StandardMetrics -------------------
+  - id: leaf_g_bat_voltage          # ms_v_bat_voltage (0x1DB), used by 0x390
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  - id: leaf_g_charge_voltage       # ms_v_charge_voltage
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  - id: leaf_g_charge_current       # ms_v_charge_current
+    type: float
+    restore_value: no
+    initial_value: '0.0f'
+  - id: leaf_g_charge_inprogress    # ms_v_charge_inprogress
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: leaf_g_charge_pilot         # ms_v_charge_pilot
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: leaf_g_gen_inprogress       # ms_v_gen_inprogress (V2X)
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: leaf_g_env_heating          # ms_v_env_heating (0x54B), gates 0x54A setpoint
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: leaf_g_env_cooling          # ms_v_env_cooling (0x54B), gates 0x54A setpoint
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: leaf_g_climate_really_off   # m_climate_really_off (0x54C), used by 0x54B
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: leaf_g_battery_type         # m_battery_type: 0=UNKNOWN, 1=TYPE_1, 2=TYPE_2
+    # OVMS auto-detects this from 0x5BC charge-time mux 21 (-> 2) or 9 (-> 1).
+    # OVMS notes that type-2 24/30 kWh cars from mid-2015 (US/JP) / 2016 (UK)
+    # always send 0x1FFF for the 80% values, so mux 21 may never arrive and the
+    # type stays UNKNOWN, which blocks all charge-time sensors. If that happens on
+    # this car, set initial_value to '2' (AZE0 = battery type 2).
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+script:
+  # Port of vehicle_nissanleaf_charger_status(), OVMS L489-622, AZE0 path
+  # (m_AZE0_charger = true, m_ZE0_charger = false). Poll-state changes, charge-kWh
+  # reset and ms_v_charge_mode are OVMS-internal and omitted.
+  # status: 0=IDLE 1=PLUGGED_IN_TIMER_WAIT 2=CHARGING 3=QUICK_CHARGING
+  #         4=FINISHED 5=INTERRUPTED 6=V2X   (ChargerStatus enum, leaf.h)
+  - id: leaf_charger_status
+    mode: queued
+    parameters:
+      status: int
+    then:
+      - lambda: |-
+          auto pub_txt = [](text_sensor::TextSensor *t, const std::string &s) {
+            if (t->state != s) t->publish_state(s);
+          };
+          bool fast_charge = false;
+          switch (status) {
+            case 0:  // CHARGER_STATUS_IDLE (L494-502)
+              id(leaf_g_charge_inprogress) = false;
+              id(leaf_g_gen_inprogress) = false;
+              pub_txt(id(leaf_charge_state), "stopped");
+              break;
+            case 1:  // CHARGER_STATUS_PLUGGED_IN_TIMER_WAIT (L503-516)
+              id(leaf_g_charge_inprogress) = false;
+              if (id(leaf_g_charge_pilot)) pub_txt(id(leaf_charge_state), "timerwait");
+              else                         pub_txt(id(leaf_charge_state), "stopped");  // substate "powerwait"
+              break;
+            case 3:  // CHARGER_STATUS_QUICK_CHARGING (L517-519)
+              fast_charge = true;
+              // fallthrough
+            case 2:  // CHARGER_STATUS_CHARGING (L520-554)
+              id(leaf_g_charge_inprogress) = true;
+              pub_txt(id(leaf_charge_type), fast_charge ? "chademo" : "type1");
+              pub_txt(id(leaf_charge_state), "charging");
+              break;
+            case 6:  // CHARGER_STATUS_V2X (L555-569)
+              id(leaf_g_gen_inprogress) = true;
+              break;
+            case 5:  // CHARGER_STATUS_INTERRUPTED (L570-588)
+              id(leaf_g_charge_current) = 0.0f;
+              id(leaf_g_charge_voltage) = 0.0f;  // AZE0 doesn't know line voltage
+              id(leaf_g_charge_inprogress) = false;
+              pub_txt(id(leaf_charge_state), "stopped");
+              break;
+            case 4:  // CHARGER_STATUS_FINISHED (L589-606)
+              id(leaf_g_charge_current) = 0.0f;
+              id(leaf_g_charge_voltage) = 0.0f;
+              id(leaf_g_charge_inprogress) = false;
+              pub_txt(id(leaf_charge_state), "done");
+              break;
+          }
+          // L608-621: any non-charging status zeroes line current/voltage (AZE0)
+          if (status != 2 && status != 3) {
+            id(leaf_g_charge_current) = 0.0f;
+            id(leaf_g_charge_voltage) = 0.0f;
+          }
+          id(leaf_charging).publish_state(id(leaf_g_charge_inprogress));
+          id(leaf_v2x_exporting).publish_state(id(leaf_g_gen_inprogress));
+          id(leaf_charge_voltage).publish_state(id(leaf_g_charge_voltage));
+          id(leaf_charge_current).publish_state(id(leaf_g_charge_current));
+
+canbus:
+  - id: !extend can_ev
+    on_frame:
+      # -----------------------------------------------------------------------
+      # Catch-all: any standard-ID EV-CAN frame marks the car awake.
+      # (Not an OVMS decode; OVMS tracks awake state from Car-CAN 0x60D.)
+      - can_id: 0
+        can_id_mask: 0
+        then:
+          - lambda: |-
+              id(leaf_last_frame_millis) = millis();
+
+      # -----------------------------------------------------------------------
+      # 0x1D4  VCM: additional charge status.  OVMS L1099-1106
+      # d[6] bit7 == 0 while charging in progress -> CHARGER_STATUS_INTERRUPTED
+      - can_id: 0x1D4
+        then:
+          - lambda: |-
+              if (x.size() < 7) return;
+              if ((x[6] >> 7) == 0 && id(leaf_g_charge_inprogress)) {
+                id(leaf_charger_status).execute(5);  // CHARGER_STATUS_INTERRUPTED
+              }
+
+      # -----------------------------------------------------------------------
+      # 0x1DA  Inverter: motor torque / rpm.  OVMS L1107-1131
+      # OVMS marks the torque scaling as a guess ("guess based on rpm").
+      - can_id: 0x1DA
+        then:
+          - lambda: |-
+              if (x.size() < 6) return;
+              int16_t nl_mot_torq = (int16_t)((x[2] & 0x07) << 8 | x[3]);
+              int16_t nl_rpm      = (int16_t)(x[4] << 8 | x[5]);
+              if ((x[2] & 0x04) == 0x04) nl_mot_torq = nl_mot_torq | 0xf800;  // sign-extend 11 bit
+              if ((x[4] & 0x40) == 0x40) nl_rpm = nl_rpm | 0x8000;
+              nl_rpm = nl_rpm / 2;
+              nl_mot_torq = nl_mot_torq / 2;  // guess based on rpm (OVMS comment)
+              id(leaf_motor_rpm).publish_state(nl_rpm);
+              // torque (Nm) to power: 2*pi/60 * rpm * torque, OVMS result in kW
+              id(leaf_inverter_power).publish_state(nl_rpm * nl_mot_torq * 0.10472 / 1000.0);
+
+      # -----------------------------------------------------------------------
+      # 0x1DB  LBC: pack current, pack voltage, instrument SOC.  OVMS L1132-1230
+      # (The OVMS MITM "stop charging" rewrite in this case transmits on the bus;
+      #  not ported. ZE1 CHAdeMO patch skipped: cfg_ze1=false.)
+      - can_id: 0x1DB
+        then:
+          - lambda: |-
+              if (x.size() < 5) return;
+              // current: 11 bit two's complement, big endian from bit 0, 0.5 A/bit
+              int16_t nl_battery_current = ((int16_t) x[0] << 3) | (x[1] & 0xe0) >> 5;
+              if (nl_battery_current & 0x0400) nl_battery_current |= 0xf800;
+              // sign flipped so battery output (discharge) is positive
+              float battery_current = -nl_battery_current / 2.0f;
+              // voltage: 10 bit unsigned big endian from bit 16, 0.5 V/bit
+              int16_t nl_battery_voltage = ((uint16_t) x[2] << 2) | (x[3] & 0xc0) >> 6;
+              float battery_voltage = nl_battery_voltage / 2.0f;
+              // power in kW, computed by OVMS from V * I
+              float battery_power = battery_voltage * battery_current / 1000.0f;
+              id(leaf_g_bat_voltage) = battery_voltage;
+              id(leaf_pack_current).publish_state(battery_current);
+              id(leaf_pack_voltage).publish_state(battery_voltage);
+              id(leaf_pack_power).publish_state(battery_power);
+              // instrument-cluster SOC (always 0 on ZE1; valid on AZE0)
+              uint8_t soc = x[4] & 0x7f;
+              if (soc != 0x7f) id(leaf_soc).publish_state(soc);
+
+      # -----------------------------------------------------------------------
+      # 0x1DC  LBC: battery power limits.  OVMS L1231-1239
+      - can_id: 0x1DC
+        then:
+          - lambda: |-
+              if (x.size() < 4) return;
+              id(leaf_discharge_power_limit).publish_state((x[0] << 2 | x[1] >> 6) / 4.0);
+              id(leaf_regen_power_limit).publish_state(((x[1] & 0x3f) << 2 | x[2] >> 4) / 4.0);
+              id(leaf_charge_power_limit).publish_state(((x[2] & 0x0f) << 6 | x[3] >> 2) / 10.0);
+
+      # -----------------------------------------------------------------------
+      # 0x284  ABS: vehicle speed.  OVMS L1240-1263
+      # raw / 98 approximates OBD-II / GPS speed (dash speedo reads ~10% higher).
+      - can_id: 0x284
+        then:
+          - lambda: |-
+              if (x.size() < 6) return;
+              uint16_t car_speed16 = x[4];
+              car_speed16 = car_speed16 << 8;
+              car_speed16 = car_speed16 | x[5];
+              id(leaf_speed).publish_state((float) car_speed16 / 98.0f);  // DEFAULT_SPEED_DIVISOR
+
+      # 0x380  ZE0 (Gen 1, 2011-2012) charger.  OVMS L1264-1303.  NOT ported:
+      #   an AZE0 car sends 0x390 instead.
+
+      # -----------------------------------------------------------------------
+      # 0x390  AZE0 (Gen 2) on-board charger status.  OVMS L1304-1395
+      - can_id: 0x390
+        then:
+          - lambda: |-
+              if (x.size() < 7) return;
+              float charge_power     = ((x[0] & 0x01) << 8 | x[1]) * 100;  // W
+              float max_charge_power = ((x[5] & 0x01) << 8 | x[6]) * 100;  // W
+              bool ac_state = (x[3] & 0x20) == 0x20;  // AC charge relay
+              bool qc_state = (x[4] & 0x40) == 0x40;  // CHAdeMO relay
+              bool vg_state = (x[0] >> 4 == 0x09);    // V2X exporting
+
+              id(leaf_ac_relay).publish_state(ac_state);
+              id(leaf_qc_relay).publish_state(qc_state);
+
+              if ((qc_state || ac_state) && !vg_state) {
+                id(leaf_g_charge_pilot) = true;
+              } else {
+                id(leaf_g_charge_pilot) = false;
+                id(leaf_g_charge_voltage) = 0.0f;
+              }
+              id(leaf_plugged_in).publish_state(id(leaf_g_charge_pilot));
+
+              // V2X: OVMS sets ms_v_gen_voltage = battery voltage (L1330-1339)
+              float gen_voltage = vg_state ? id(leaf_g_bat_voltage) : 0.0f;
+
+              if (qc_state && !vg_state) id(leaf_g_charge_voltage) = id(leaf_g_bat_voltage);
+              // AC: either 110 V or 220 V (abnormal AC wave reports 330 V)
+              if (ac_state) id(leaf_g_charge_voltage) = ((x[3] >> 3) & 0x03) * 110;
+
+              float cv = id(leaf_g_charge_voltage);
+              if (cv > 0 && !vg_state) {
+                id(leaf_g_charge_current) = charge_power / cv;
+                id(leaf_charge_current_limit).publish_state(max_charge_power / cv);
+                id(leaf_charge_power).publish_state(charge_power / 1000.0);
+              } else if (gen_voltage > 0 && vg_state) {
+                // OVMS fills ms_v_gen_* here from battery V/I; covered by pack sensors.
+              } else {
+                id(leaf_g_charge_current) = 0.0f;
+                id(leaf_charge_current_limit).publish_state(0);
+                id(leaf_charge_power).publish_state(0);
+              }
+
+              // AC charger status (L1362-1393)
+              uint8_t st = (x[5] >> 1) & 0x3f;
+              id(leaf_ac_charger_status_raw).publish_state(st);
+              int status = -1;
+              switch (st) {
+                case 0x01:
+                  if (qc_state && !vg_state)      status = 3;  // QUICK_CHARGING
+                  else if (qc_state && vg_state)  status = 6;  // V2X
+                  else                            status = 0;  // IDLE
+                  break;
+                case 0x02: status = 4; break;                  // FINISHED
+                case 0x04:
+                  status = (id(leaf_g_charge_voltage) > 0) ? 2 /*CHARGING*/ : 5 /*INTERRUPTED*/;
+                  break;
+                case 0x08:
+                case 0x09: status = 0; break;                  // IDLE
+                case 0x0c: status = 1; break;                  // PLUGGED_IN_TIMER_WAIT
+              }
+              if (status >= 0) {
+                id(leaf_charger_status).execute(status);  // publishes charge V / I too
+              } else {
+                id(leaf_charge_voltage).publish_state(id(leaf_g_charge_voltage));
+                id(leaf_charge_current).publish_state(id(leaf_g_charge_current));
+              }
+
+      # -----------------------------------------------------------------------
+      # 0x50A  VCM: battery heater request granted (modelyear >= 2013).  OVMS L1396-1403
+      - can_id: 0x50A
+        then:
+          - lambda: |-
+              if (x.size() < 7) return;
+              id(leaf_battery_heater_granted).publish_state(x[6] & 0x20);
+
+      # -----------------------------------------------------------------------
+      # 0x54A  HVAC: cabin setpoint.  OVMS L1404-1413
+      # Setpoint resets when heating/cooling is off, so only update while running.
+      # OVMS uses integer division (d[4] / 2), i.e. 1 degC steps; copied as-is.
+      - can_id: 0x54A
+        then:
+          - lambda: |-
+              if (x.size() < 5) return;
+              if (id(leaf_g_env_heating) || id(leaf_g_env_cooling)) {
+                float setpoint_float = x[4] / 2;
+                id(leaf_climate_setpoint).publish_state(setpoint_float);
+              }
+
+      # -----------------------------------------------------------------------
+      # 0x54B  HVAC: fan, vent, intake, heat/cool/HVAC state.  OVMS L1414-1552
+      # Ported branch: modelyear 2013..2015 (OVMS L1490-1513).
+      # Alternatives in OVMS, not used here:
+      #   modelyear < 2013 (L1466-1489): hvac = d[1] in {0x0a,0x48,0x4b,0x71,0x76,0x78}
+      #     || fan != 0; cooling = d[1] & 0x10; heating = d[1] & 0x02.
+      #   modelyear >= 2016 (L1514-1541): cooling = d[1] & 0x30; heating = d[1] & 0x01;
+      #     auto = d[1] & 0x02; remote heat/cool = !car_on && heating/cooling;
+      #     hvac = d[1] != 0x08 && d[1] != 0x04; fan forced to 0 when hvac off.
+      - can_id: 0x54B
+        then:
+          - lambda: |-
+              if (x.size() < 5) return;
+              auto pub_txt = [](text_sensor::TextSensor *t, const std::string &s) {
+                if (t->state != s) t->publish_state(s);
+              };
+              int fanspeed_int = ((x[4] & 0x38) >> 3);  // bits 5:3, 0..7
+              int fan_speed = (int) (fanspeed_int / 7.0 * 100);  // OVMS metric is Int
+              id(leaf_fan_speed).publish_state(fan_speed);
+
+              switch (x[2]) {
+                case 0x80: pub_txt(id(leaf_vent_mode), "off"); break;
+                case 0x88: pub_txt(id(leaf_vent_mode), "face"); break;
+                case 0x90: pub_txt(id(leaf_vent_mode), "face|feet"); break;
+                case 0x98: pub_txt(id(leaf_vent_mode), "feet"); break;
+                case 0xA0: pub_txt(id(leaf_vent_mode), "windscreen|feet"); break;
+                case 0xA8: pub_txt(id(leaf_vent_mode), "windscreen"); break;
+                default:   pub_txt(id(leaf_vent_mode), ""); break;
+              }
+              switch (x[3]) {
+                case 0x09: pub_txt(id(leaf_air_intake), "recirc"); break;
+                case 0x12: pub_txt(id(leaf_air_intake), "fresh"); break;
+                case 0x92: pub_txt(id(leaf_air_intake), "defrost"); break;
+                default:   pub_txt(id(leaf_air_intake), ""); break;
+              }
+
+              // modelyear 2013..2015 branch
+              bool cooling = x[1] == 0x78 ||  // cool only
+                             x[1] == 0x79 ||  // cool + heat
+                             x[1] == 0x76;    // cool + auto
+              bool heating = (x[1] & 0x01);
+              // climate_on works only while the car is on (OVMS comment)
+              bool climate_on = (x[0] == 0x10);
+              id(leaf_g_env_heating) = heating;
+              id(leaf_g_env_cooling) = cooling;
+              id(leaf_heating).publish_state(heating);
+              id(leaf_cooling).publish_state(cooling);
+              // remote heat/cool only work when preheat is started while on the charger
+              id(leaf_remote_heat).publish_state(x[1] == 0x4b);
+              id(leaf_remote_cool).publish_state(x[1] == 0x71);
+              bool hvac_calculated = (climate_on
+                                      & (fan_speed != 0)
+                                      & !id(leaf_g_climate_really_off));
+              id(leaf_hvac_on).publish_state(hvac_calculated);
+
+              bool fan_only = ((x[1] == 0x48 || x[1] == 0x46) && fanspeed_int != 0);
+              id(leaf_fan_only).publish_state(fan_only);
+
+      # -----------------------------------------------------------------------
+      # 0x54C  HVAC: ambient temperature (0.5 degC, -40 offset) + "really off" flag.
+      # OVMS L1553-1567
+      - can_id: 0x54C
+        then:
+          - lambda: |-
+              if (x.size() < 7) return;
+              id(leaf_g_climate_really_off) = (x[5] == 0x00 || x[5] == 0xf8);
+              if (x[6] != 0xff) id(leaf_ambient_temp).publish_state(x[6] / 2.0 - 40);
+
+      # -----------------------------------------------------------------------
+      # 0x54F  HVAC: cabin temperature.  OVMS L1568-1593
+      # AZE0: Fahrenheit, OVMS notes it may be off by ~6 degC (xnl.cabintempoffset, default 0).
+      # ZE1 alternative (cfg_ze1): d[0] / 2 - 40 degC, skip 0x50 and 20.
+      - can_id: 0x54F
+        then:
+          - lambda: |-
+              if (x.size() < 1) return;
+              if (x[0] != 20) {
+                id(leaf_cabin_temp).publish_state((5.0 / 9.0 * (x[0] - 32)) + 0.0);  // + cabintempoffset
+              }
+
+      # -----------------------------------------------------------------------
+      # 0x55A  Inverter: motor / inverter temperature, Fahrenheit "guesses" per OVMS.
+      # OVMS L1594-1602
+      - can_id: 0x55A
+        then:
+          - lambda: |-
+              if (x.size() < 3) return;
+              id(leaf_motor_temp).publish_state(5.0 / 9.0 * (x[1] - 32));
+              id(leaf_inverter_temp).publish_state(5.0 / 9.0 * (x[2] - 32));
+
+      # -----------------------------------------------------------------------
+      # 0x55B  LBC: 10-bit SOC, 0.1 %/bit (never reaches 0/100 %).  OVMS L1603-1614
+      - can_id: 0x55B
+        then:
+          - lambda: |-
+              if (x.size() < 2) return;
+              uint16_t soc = x[0] << 2 | x[1] >> 6;
+              if (soc != 0x3ff) id(leaf_soc_lbc).publish_state(soc / 10.0);
+
+      # 0x59E  OVMS L1615-1665.  NOT ported: only decoded for ZE1 (dashboard SOC in d[7]);
+      #   the AZE0 capacity decode there is commented out in OVMS as wrong.
+
+      # -----------------------------------------------------------------------
+      # 0x5BC  LBC: GIDs, SOH, charge/capacity bars, charge-limit reason,
+      #        charge-time estimates (multiplexed).  OVMS L1666-1881
+      - can_id: 0x5BC
+        then:
+          - lambda: |-
+              if (x.size() < 8) return;
+              auto pub_txt = [](text_sensor::TextSensor *t, const std::string &s) {
+                if (t->state != s) t->publish_state(s);
+              };
+
+              // Charge power limit reason (PowerLimitStates enum, leaf.h)
+              switch (x[5] >> 5) {
+                case 0: pub_txt(id(leaf_charge_limit_reason), "normal"); break;
+                case 1: pub_txt(id(leaf_charge_limit_reason), "capacity drop"); break;
+                case 2: pub_txt(id(leaf_charge_limit_reason), "malfunction"); break;
+                case 3: pub_txt(id(leaf_charge_limit_reason), "high temp"); break;
+                case 4: pub_txt(id(leaf_charge_limit_reason), "low temp"); break;
+              }
+
+              // SOH (non-ZE1). Mask copied verbatim from OVMS: (d[4] >> 1) & 0xF7
+              uint8_t soh = (x[4] >> 1 & 0xF7);
+              id(leaf_soh).publish_state(soh);
+
+              // Bars: d[4] bit0 muxes d[2]: 1 = capacity bars, 0 = charge bars.
+              // AZE0/ZE1: upper nibble of d[2], 0..15 mapped to 0..12.
+              // ZE0 alternative (OVMS else-branch): bars = d[2] & 0x0F.
+              static const uint8_t map_15_to_12[] = {0, 1, 2, 3, 4, 4, 5, 6, 7, 8, 8, 9, 10, 11, 12, 12};
+              uint8_t mx_bars = (x[4] & 0x01);
+              uint8_t bars = map_15_to_12[(x[2] >> 4) & 0x0F];
+              if (mx_bars) id(leaf_capacity_bars).publish_state(bars);
+              else         id(leaf_charge_bars).publish_state(bars);
+
+              // GIDs: d[5] bit4 muxes the 10-bit value: 0 = remaining, 1 = max (30 kWh+ only;
+              // OVMS: always 0 on 24 kWh packs).
+              uint8_t mx_gids = (x[5] & 0x10) >> 4;
+              uint16_t nl_gids = ((uint16_t) x[0] << 2) | ((x[1] & 0xc0) >> 6);
+              if (nl_gids != 1023) {  // invalid during startup
+                if (mx_gids == 0x00) {
+                  id(leaf_gids).publish_state(nl_gids);
+                  id(leaf_energy_remaining).publish_state(nl_gids * 80 / 1000.0f);  // GEN_1_WH_PER_GID
+                  // "new car" SOC = gids / xnl.maxGids. 24 kWh default GEN_1_NEW_CAR_GIDS = 281;
+                  // 30 kWh: GEN_1_30_NEW_CAR_GIDS = 356.
+                  const uint16_t max_gids = 281;
+                  float soc_new_car = (nl_gids * 100.0) / max_gids;
+                  id(leaf_soc_gids).publish_state(soc_new_car);
+                  // ZE0 only (m_ZE0_charger): full capacity = (((d[1]&0x3F)<<4 | d[2]>>4) + 250) * 80 Wh
+                } else {
+                  // 30 kWh and up: max GIDs / energy capacity
+                  id(leaf_max_gids).publish_state(nl_gids);
+                  id(leaf_energy_capacity).publish_state(nl_gids * 80 / 1000.0f);
+                }
+              }
+
+              // Estimated charge times, mux in d[5..6]:  ......mm mmmvvvvv vvvvvvvv
+              uint16_t mx  = (x[5] << 3 | x[6] >> 5) & 0x1f;
+              uint16_t val = (x[6] << 8 | x[7]) & 0x1fff;
+              if (val != 0x1fff) {
+                if (id(leaf_g_battery_type) == 0) {  // BATTERY_TYPE_UNKNOWN: auto-detect
+                  if (mx == 21)     id(leaf_g_battery_type) = 2;  // (|| cfg_ze1)
+                  else if (mx == 9) id(leaf_g_battery_type) = 1;
+                  if (id(leaf_g_battery_type) != 0)
+                    id(leaf_battery_type).publish_state(id(leaf_g_battery_type) == 1 ? "type 1" : "type 2");
+                } else {
+                  // CHARGE_DURATION_* enum: 7=80_L2 8=100_L2 11=80_L1_220 12=100_L1_220
+                  //                         15=80_L1_110 16=100_L1_110
+                  int cd = -1;
+                  if (mx == 0) {
+                    id(leaf_quick_charge_time).publish_state(val);
+                  } else if (id(leaf_g_battery_type) == 1) {  // early ZE0
+                    switch (mx) {
+                      case 9:  cd = 12; break;  // 100_L1_220
+                      case 17: cd = 16; break;  // 100_L1_110
+                      case 10: cd = 11; break;  // 80_L1_220
+                      case 18: cd = 15; break;  // 80_L1_110
+                    }
+                  } else {  // late ZE0 and AZE0 (!cfg_ze1). ZE1 alternative: cd = mx for 1..16
+                    switch (mx) {
+                      case 5:  cd = 8;  break;  // 100_L2   (6.6 kW)
+                      case 8:  cd = 12; break;  // 100_L1_220
+                      case 11: cd = 16; break;  // 100_L1_110
+                      case 18: cd = 7;  break;  // 80_L2
+                      case 21: cd = 11; break;  // 80_L1_220
+                      case 24: cd = 15; break;  // 80_L1_110
+                    }
+                  }
+                  switch (cd) {
+                    case 8:  id(leaf_charge_time_100_l2).publish_state(val); break;
+                    case 12: id(leaf_charge_time_100_l1_220).publish_state(val); break;
+                    case 16: id(leaf_charge_time_100_l1_110).publish_state(val); break;
+                    case 7:  id(leaf_charge_time_80_l2).publish_state(val); break;
+                    case 11: id(leaf_charge_time_80_l1_220).publish_state(val); break;
+                    case 15: id(leaf_charge_time_80_l1_110).publish_state(val); break;
+                  }
+                }
+              }
+
+      # 0x5BF  ZE0 (Gen 1) charger / J1772 pilot.  OVMS L1882-1936.  NOT ported (ZE0 only).
+
+      # -----------------------------------------------------------------------
+      # 0x5C0  LBC: battery temperature + battery heater flags.  OVMS L1937-1954
+      # Battery temp is only valid when d[0] >> 6 == 1 (mux). OVMS uses integer
+      # division (d[2] / 2 - 40), giving 1 degC steps; copied as-is.
+      - can_id: 0x5C0
+        then:
+          - lambda: |-
+              if (x.size() < 5) return;
+              if ((x[0] >> 6) == 1) {
+                id(leaf_battery_temp).publish_state((float) (x[2] / 2 - 40));
+              }
+              if (x[4]) {  // modelyear >= 2013
+                id(leaf_battery_heater_present).publish_state(x[4] & 0x01);
+                id(leaf_battery_heat_requested).publish_state(x[1] & 0x01);
+              }
+
+      # -----------------------------------------------------------------------
+      # 0x679  VCM wake-up on J1772 plug-in.  OVMS L1955-1957 (log only)
+      - can_id: 0x679
+        then:
+          - lambda: |-
+              ESP_LOGI("leaf", "J1772/VCM Wakeup!");
+
+# =============================================================================
+# Entities. Raw publish rate is 10..100 ms per frame; filters throttle what
+# reaches Home Assistant. Analog values: 2 s average + small delta. Discrete
+# values: 5 s throttle + delta 1. Binary sensors only publish on change.
+# =============================================================================
+sensor:
+  # ---- State of charge / energy ---------------------------------------------
+  - platform: template
+    id: leaf_soc
+    name: "Leaf SOC"
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+    filters:
+      - throttle: 5s
+      - delta: 1
+  - platform: template
+    id: leaf_soc_lbc
+    name: "Leaf SOC (LBC)"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters:
+      - throttle_average: 5s
+      - delta: 0.1
+  - platform: template
+    id: leaf_soc_gids
+    name: "Leaf SOC (GIDs)"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters:
+      - throttle: 5s
+      - delta: 0.3
+  - platform: template
+    id: leaf_gids
+    name: "Leaf GIDs"
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: mdi:battery-charging-medium
+    update_interval: never
+    filters:
+      - throttle: 5s
+      - delta: 1
+  - platform: template
+    id: leaf_max_gids
+    name: "Leaf Max GIDs"
+    state_class: measurement
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    icon: mdi:battery-high
+    update_interval: never
+    filters:
+      - throttle: 30s
+      - delta: 1
+  - platform: template
+    id: leaf_energy_remaining
+    name: "Leaf Energy Remaining"
+    unit_of_measurement: "kWh"
+    device_class: energy_storage
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: never
+    filters:
+      - throttle: 5s
+      - delta: 0.08
+  - platform: template
+    id: leaf_energy_capacity
+    name: "Leaf Energy Capacity"
+    unit_of_measurement: "kWh"
+    device_class: energy_storage
+    state_class: measurement
+    accuracy_decimals: 2
+    entity_category: diagnostic
+    update_interval: never
+    filters:
+      - throttle: 30s
+      - delta: 0.08
+  - platform: template
+    id: leaf_soh
+    name: "Leaf SOH"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: mdi:battery-heart-variant
+    update_interval: never
+    filters:
+      - throttle: 30s
+      - delta: 1
+  - platform: template
+    id: leaf_capacity_bars
+    name: "Leaf Capacity Bars"
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: mdi:battery-high
+    update_interval: never
+    filters:
+      - throttle: 30s
+      - delta: 1
+  - platform: template
+    id: leaf_charge_bars
+    name: "Leaf Charge Bars"
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: mdi:battery-medium
+    update_interval: never
+    filters:
+      - throttle: 5s
+      - delta: 1
+
+  # ---- Pack electrical -------------------------------------------------------
+  - platform: template
+    id: leaf_pack_voltage
+    name: "Leaf Pack Voltage"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters:
+      - throttle_average: 2s
+      - delta: 0.5
+  - platform: template
+    id: leaf_pack_current
+    name: "Leaf Pack Current"
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters:
+      - throttle_average: 2s
+      - delta: 0.5
+  - platform: template
+    id: leaf_pack_power
+    name: "Leaf Pack Power"
+    unit_of_measurement: "kW"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: never
+    filters:
+      - throttle_average: 2s
+      - delta: 0.05
+  - platform: template
+    id: leaf_battery_temp
+    name: "Leaf Battery Temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+    filters:
+      - throttle: 10s
+      - delta: 1
+  - platform: template
+    id: leaf_discharge_power_limit
+    name: "Leaf Discharge Power Limit"
+    unit_of_measurement: "kW"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 2
+    entity_category: diagnostic
+    update_interval: never
+    filters:
+      - throttle_average: 5s
+      - delta: 0.5
+  - platform: template
+    id: leaf_regen_power_limit
+    name: "Leaf Regen Power Limit"
+    unit_of_measurement: "kW"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 2
+    entity_category: diagnostic
+    update_interval: never
+    filters:
+      - throttle_average: 5s
+      - delta: 0.5
+  - platform: template
+    id: leaf_charge_power_limit
+    name: "Leaf Charge Power Limit"
+    unit_of_measurement: "kW"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    update_interval: never
+    filters:
+      - throttle_average: 5s
+      - delta: 0.2
+
+  # ---- Drivetrain --------------------------------------------------------------
+  - platform: template
+    id: leaf_speed
+    name: "Leaf Speed"
+    unit_of_measurement: "km/h"
+    device_class: speed
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters:
+      - throttle_average: 2s
+      - delta: 0.5
+  - platform: template
+    id: leaf_motor_rpm
+    name: "Leaf Motor RPM"
+    unit_of_measurement: "rpm"
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: mdi:engine
+    update_interval: never
+    filters:
+      - throttle_average: 2s
+      - delta: 20
+  - platform: template
+    id: leaf_inverter_power
+    name: "Leaf Motor Power (estimated)"
+    unit_of_measurement: "kW"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters:
+      - throttle_average: 2s
+      - delta: 0.2
+  - platform: template
+    id: leaf_motor_temp
+    name: "Leaf Motor Temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: never
+    filters:
+      - throttle_average: 10s
+      - delta: 0.5
+  - platform: template
+    id: leaf_inverter_temp
+    name: "Leaf Inverter Temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: never
+    filters:
+      - throttle_average: 10s
+      - delta: 0.5
+
+  # ---- Charging ----------------------------------------------------------------
+  - platform: template
+    id: leaf_charge_power
+    name: "Leaf Charge Power"
+    unit_of_measurement: "kW"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters:
+      - throttle_average: 2s
+      - delta: 0.05
+  - platform: template
+    id: leaf_charge_voltage
+    name: "Leaf Charge Line Voltage"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+    filters:
+      - throttle: 5s
+      - delta: 1
+  - platform: template
+    id: leaf_charge_current
+    name: "Leaf Charge Line Current"
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters:
+      - throttle_average: 2s
+      - delta: 0.1
+  - platform: template
+    id: leaf_charge_current_limit
+    name: "Leaf Charge Current Limit"
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    update_interval: never
+    filters:
+      - throttle: 5s
+      - delta: 0.1
+  - platform: template
+    id: leaf_ac_charger_status_raw
+    name: "Leaf AC Charger Status Code"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    icon: mdi:ev-plug-type1
+    update_interval: never
+    filters:
+      - throttle: 2s
+      - delta: 1
+  - platform: template
+    id: leaf_quick_charge_time
+    name: "Leaf Quick Charge Time"
+    # OVMS stores this (0x5BC mux 0) without a unit.
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: never
+    filters:
+      - throttle: 30s
+      - delta: 1
+  - platform: template
+    id: leaf_charge_time_100_l2
+    name: "Leaf Charge Time to 100% (6.6 kW)"
+    unit_of_measurement: "min"
+    device_class: duration
+    accuracy_decimals: 0
+    update_interval: never
+    filters:
+      - throttle: 30s
+      - delta: 1
+  - platform: template
+    id: leaf_charge_time_100_l1_220
+    name: "Leaf Charge Time to 100% (200 V)"
+    unit_of_measurement: "min"
+    device_class: duration
+    accuracy_decimals: 0
+    update_interval: never
+    filters:
+      - throttle: 30s
+      - delta: 1
+  - platform: template
+    id: leaf_charge_time_100_l1_110
+    name: "Leaf Charge Time to 100% (100 V)"
+    unit_of_measurement: "min"
+    device_class: duration
+    accuracy_decimals: 0
+    update_interval: never
+    filters:
+      - throttle: 30s
+      - delta: 1
+  - platform: template
+    id: leaf_charge_time_80_l2
+    name: "Leaf Charge Time to 80% (6.6 kW)"
+    unit_of_measurement: "min"
+    device_class: duration
+    accuracy_decimals: 0
+    update_interval: never
+    filters:
+      - throttle: 30s
+      - delta: 1
+  - platform: template
+    id: leaf_charge_time_80_l1_220
+    name: "Leaf Charge Time to 80% (200 V)"
+    unit_of_measurement: "min"
+    device_class: duration
+    accuracy_decimals: 0
+    update_interval: never
+    filters:
+      - throttle: 30s
+      - delta: 1
+  - platform: template
+    id: leaf_charge_time_80_l1_110
+    name: "Leaf Charge Time to 80% (100 V)"
+    unit_of_measurement: "min"
+    device_class: duration
+    accuracy_decimals: 0
+    update_interval: never
+    filters:
+      - throttle: 30s
+      - delta: 1
+
+  # ---- Climate -----------------------------------------------------------------
+  - platform: template
+    id: leaf_climate_setpoint
+    name: "Leaf Climate Setpoint"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+    filters:
+      - throttle: 2s
+      - delta: 0.5
+  - platform: template
+    id: leaf_fan_speed
+    name: "Leaf Fan Speed"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: mdi:fan
+    update_interval: never
+    filters:
+      - throttle: 2s
+      - delta: 1
+  - platform: template
+    id: leaf_ambient_temp
+    name: "Leaf Ambient Temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters:
+      - throttle_average: 10s
+      - delta: 0.5
+  - platform: template
+    id: leaf_cabin_temp
+    name: "Leaf Cabin Temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters:
+      - throttle_average: 10s
+      - delta: 0.5
+
+binary_sensor:
+  - platform: template
+    id: leaf_car_awake
+    name: "Leaf Car Awake"
+    device_class: running
+    # EV-CAN traffic seen within the last 10 s
+    lambda: |-
+      uint32_t last = id(leaf_last_frame_millis);
+      return last != 0 && (millis() - last) < 10000;
+    # Timing of bus wake/sleep, for sizing the wake-and-peek window.
+    on_press:
+      - lambda: |-
+          id(leaf_bus_wake_millis) = millis();
+          id(leaf_bus_wake_rx) = id(can_ev).get_rx_total();
+          ESP_LOGI("leaf_bus", "EV-CAN awake (first frame seen)");
+    on_release:
+      - lambda: |-
+          uint32_t up = id(leaf_last_frame_millis) - id(leaf_bus_wake_millis);
+          ESP_LOGI("leaf_bus", "EV-CAN asleep: traffic lasted %.1f s, %u frames, %u ids seen since boot",
+                   up / 1000.0f, (unsigned) (id(can_ev).get_rx_total() - id(leaf_bus_wake_rx)),
+                   (unsigned) id(can_ev).get_unique_id_count());
+  # ---- Charging ----------------------------------------------------------------
+  - platform: template
+    id: leaf_charging
+    name: "Leaf Charging"
+    device_class: battery_charging
+  - platform: template
+    id: leaf_plugged_in
+    # OVMS ms_v_charge_pilot from 0x390: true while the AC or CHAdeMO relay is
+    # closed (and not V2X). OVMS notes it is relay state, so a plugged-in car on a
+    # timer or after charge end can read false.
+    name: "Leaf Plugged In"
+    device_class: plug
+  - platform: template
+    id: leaf_ac_relay
+    name: "Leaf AC Charge Relay"
+    entity_category: diagnostic
+  - platform: template
+    id: leaf_qc_relay
+    name: "Leaf Quick Charge Relay"
+    entity_category: diagnostic
+  - platform: template
+    id: leaf_v2x_exporting
+    name: "Leaf V2X Exporting"
+    device_class: power
+  # ---- Battery heater ----------------------------------------------------------
+  - platform: template
+    id: leaf_battery_heater_present
+    name: "Leaf Battery Heater Present"
+    entity_category: diagnostic
+  - platform: template
+    id: leaf_battery_heat_requested
+    name: "Leaf Battery Heat Requested"
+    device_class: heat
+  - platform: template
+    id: leaf_battery_heater_granted
+    name: "Leaf Battery Heater Granted"
+    device_class: heat
+  # ---- Climate -----------------------------------------------------------------
+  - platform: template
+    id: leaf_hvac_on
+    name: "Leaf Climate On"
+    device_class: running
+  - platform: template
+    id: leaf_heating
+    name: "Leaf Climate Heating"
+    device_class: heat
+  - platform: template
+    id: leaf_cooling
+    name: "Leaf Climate Cooling"
+    device_class: cold
+  - platform: template
+    id: leaf_remote_heat
+    name: "Leaf Remote Heating"
+    device_class: heat
+  - platform: template
+    id: leaf_remote_cool
+    name: "Leaf Remote Cooling"
+    device_class: cold
+  - platform: template
+    id: leaf_fan_only
+    name: "Leaf Climate Fan Only"
+    device_class: running
+
+text_sensor:
+  - platform: template
+    id: leaf_charge_state
+    name: "Leaf Charge State"
+    icon: mdi:ev-station
+    update_interval: never
+  - platform: template
+    id: leaf_charge_type
+    name: "Leaf Charge Type"
+    icon: mdi:ev-plug-chademo
+    update_interval: never
+  - platform: template
+    id: leaf_charge_limit_reason
+    name: "Leaf Charge Limit Reason"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: leaf_battery_type
+    name: "Leaf Battery Type"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: leaf_vent_mode
+    name: "Leaf Vent Mode"
+    icon: mdi:air-filter
+    update_interval: never
+  - platform: template
+    id: leaf_air_intake
+    name: "Leaf Air Intake"
+    icon: mdi:air-conditioner
+    update_interval: never

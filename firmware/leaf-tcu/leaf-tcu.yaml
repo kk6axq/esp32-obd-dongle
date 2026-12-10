@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# =============================================================================
+#  Leaf TCU replacement -- ESP32CAN OBD-II dongle (Seeed XIAO ESP32-C6)
+#
+#  EV-CAN telemetry to Home Assistant, remote climate / charge start, raw bus
+#  streaming over UDP. Written for a 2015 Nissan Leaf (AZE0, 24 kWh).
+#
+#  Build / flash from this directory:
+#     cp secrets.yaml.example secrets.yaml   # then fill it in
+#     esphome run leaf-tcu.yaml
+#  Pin map: docs/pinout.md
+# =============================================================================
+
+substitutions:
+  name: leaf-tcu
+  friendly_name: Leaf TCU
+  can_ev_tx_pin: GPIO2    # XIAO D2 -> U3 TCAN330 TXD
+  can_ev_rx_pin: GPIO21   # XIAO D3 <- U3 TCAN330 RXD
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  comment: "2015 Nissan Leaf (AZE0) EV-CAN gateway on ESP32CAN OBD-II dongle (XIAO ESP32-C6)"
+  on_boot:
+    # Sign of life: PCB LED D1 flashes 3 times as soon as the firmware runs
+    # (before Wi-Fi). Afterwards the LED shows "EV-CAN awake" (interval below).
+    - priority: 600
+      then:
+        - repeat:
+            count: 3
+            then:
+              - output.turn_on: board_led_out
+              - delay: 150ms
+              - output.turn_off: board_led_out
+              - delay: 150ms
+        - lambda: |-
+            id(boot_blink_done) = true;
+
+globals:
+  - id: boot_blink_done
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [esp32_twai]
+
+packages:
+  board: !include packages/board_xiao_c6.yaml             # esp32-c6, LED, antenna switch, HA clock
+  can: !include packages/can_ev.yaml                      # EV-CAN + UDP stream + stats
+  telemetry: !include packages/leaf_telemetry.yaml        # OVMS-derived decoding -> HA sensors
+  commands: !include packages/leaf_commands.yaml          # wake + climate/charge TX
+  persist: !include packages/leaf_persist.yaml            # last-known state across the commute / reboots, "Leaf Last Seen"
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Keep the radio awake: the UDP stream and OTA suffer badly under modem sleep.
+  power_save_mode: none
+  # The car is away from home Wi-Fi for hours: never reboot for lack of Wi-Fi
+  # (default would reboot every 15 min and lose the in-RAM state).
+  reboot_timeout: 0s
+  ap:
+    ssid: "Leaf-TCU Fallback"
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  reboot_timeout: 0s   # same reason: no HA connection while driving is normal
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+web_server:
+  port: 80
+  version: 3
+
+logger:
+  level: DEBUG
+  logs:
+    # The canbus base class logs every frame at DEBUG; at ~1000 frames/s that
+    # would swamp the log, so silence it.
+    canbus: INFO
+
+# PCB LED D1: lit while the EV-CAN is awake (frames seen in the last 10 s).
+interval:
+  - interval: 500ms
+    then:
+      - lambda: |-
+          if (!id(boot_blink_done)) return;
+          bool awake = id(leaf_car_awake).state;
+          if (id(board_led).current_values.is_on() != awake) {
+            auto call = awake ? id(board_led).turn_on() : id(board_led).turn_off();
+            call.perform();
+          }

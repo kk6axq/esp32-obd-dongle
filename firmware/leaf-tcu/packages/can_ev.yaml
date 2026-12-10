@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# =============================================================================
+#  EV-CAN interface
+#
+#  Uses the local external component `esp32_twai` (components/esp32_twai),
+#  a replacement for the stock esp32_can platform that adds listen-only mode,
+#  a dedicated receive task with microsecond timestamps, UDP frame streaming
+#  to a PC and bus statistics. It is still a `canbus` component, so the usual
+#  `on_frame:` triggers and `canbus.send` action work on `can_ev`.
+#
+#  MODE: the controller runs in NORMAL mode (it ACKs frames and can transmit),
+#  like the TCU it replaces. Listen-only mode is available (listen_only: true)
+#  for sniffing a bus you must not touch; runtime switching is possible via set_mode_listen_only().
+# =============================================================================
+
+canbus:
+  - platform: esp32_twai
+    id: can_ev
+    tx_pin: ${can_ev_tx_pin}   # set per board in the main config's substitutions
+    rx_pin: ${can_ev_rx_pin}
+    can_id: 0            # default id for canbus.send when none is given
+    bit_rate: 500KBPS
+    listen_only: false
+    rx_queue_len: 64     # TWAI driver queue (drained by the RX task)
+    rx_buffer_len: 1024  # frames buffered for the main loop (~0.5 s at full bus load)
+    tx_queue_len: 16
+    udp_port: 20000      # ESP listens here for hello/TX packets from tools/can_udp_recorder.py; 0 disables
+    # udp_destination:   # optional static stream target; otherwise learned from the recorder's hello
+    #   address: 192.168.1.10
+    #   port: 20001
+    udp_flush_interval: 20ms
+    id_stats_interval: 10s   # periodic per-ID rate table in the log; set 0s to disable
+    on_frame:
+      # Catch-all: record when the bus was last seen alive. Decoding lives in
+      # packages/leaf_telemetry.yaml.
+      - can_id: 0
+        can_id_mask: 0
+        then:
+          - lambda: |-
+              id(ev_can_last_frame_ms) = millis();
+
+globals:
+  - id: ev_can_last_frame_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+
+button:
+  - platform: template
+    name: "CAN Bus Recover"
+    icon: mdi:restart-alert
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          id(can_ev).recover_bus();
+  - platform: template
+    name: "CAN Reset Counters"
+    icon: mdi:counter
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          id(can_ev).reset_stats();
+
+sensor:
+  - platform: template
+    id: can_rx_rate
+    name: "CAN Frames per Second"
+    icon: mdi:speedometer
+    unit_of_measurement: "fps"
+    accuracy_decimals: 0
+    state_class: measurement
+    entity_category: diagnostic
+    update_interval: 2s
+    lambda: |-
+      return id(can_ev).get_rx_rate();
+  - platform: template
+    name: "CAN Frames Received"
+    icon: mdi:counter
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    update_interval: 10s
+    lambda: |-
+      return id(can_ev).get_rx_total();
+  - platform: template
+    name: "CAN Unique IDs"
+    icon: mdi:identifier
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 10s
+    lambda: |-
+      return id(can_ev).get_unique_id_count();
+  - platform: template
+    name: "CAN Frames Dropped"
+    icon: mdi:alert-circle-outline
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    update_interval: 10s
+    lambda: |-
+      return id(can_ev).get_rx_dropped() + id(can_ev).get_rx_missed_count();
+  - platform: template
+    name: "CAN Bus Errors"
+    icon: mdi:alert-circle-outline
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    update_interval: 10s
+    lambda: |-
+      return id(can_ev).get_bus_error_count();
+  - platform: template
+    name: "CAN Frames Transmitted"
+    icon: mdi:upload
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    update_interval: 10s
+    lambda: |-
+      return id(can_ev).get_tx_total();
+
+text_sensor:
+  - platform: template
+    id: can_bus_state
+    name: "CAN Bus State"
+    icon: mdi:lan-connect
+    entity_category: diagnostic
+    update_interval: 5s
+    lambda: |-
+      return id(can_ev).get_bus_state();
+
+binary_sensor:
+  - platform: template
+    id: can_stream_active
+    name: "CAN UDP Stream Active"
+    icon: mdi:access-point-network
+    entity_category: diagnostic
+    lambda: |-
+      return id(can_ev).has_udp_peer();
+
+api:
+  actions:
+    # Transmit one frame from Home Assistant (Developer tools -> Actions ->
+    # esphome.leaf_tcu_can_send). Debug tool; the Leaf commands have buttons.
+    #   can_id: 0x56E   (decimal or hex string accepted by HA as int)
+    #   data:   "00 00" or "0000"
+    - action: can_send
+      variables:
+        can_id: int
+        data: string
+      then:
+        - lambda: |-
+            std::vector<uint8_t> bytes;
+            std::string hex;
+            for (char c : data) {
+              if (isxdigit((unsigned char) c)) hex.push_back(c);
+            }
+            if (hex.size() % 2 != 0 || hex.size() > 16) {
+              ESP_LOGW("can_send", "data must be 0-8 bytes of hex, got '%s'", data.c_str());
+              return;
+            }
+            for (size_t i = 0; i < hex.size(); i += 2) {
+              bytes.push_back((uint8_t) strtoul(hex.substr(i, 2).c_str(), nullptr, 16));
+            }
+            if (id(can_ev).is_listen_only()) {
+              ESP_LOGW("can_send", "refused: CAN is in listen-only mode");
+              return;
+            }
+            ESP_LOGI("can_send", "TX id=0x%X len=%u", (unsigned) can_id, (unsigned) bytes.size());
+            id(can_ev).send_data((uint32_t) can_id, can_id > 0x7FF, bytes);

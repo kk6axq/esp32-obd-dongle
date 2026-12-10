@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# =============================================================================
+#  Last-known state: survive the commute and reboots, report when back on Wi-Fi
+#
+#  The EV-CAN sleeps when the car is parked, so the values HA sees after the
+#  car gets home are the ones captured as it was parked (plus anything that
+#  wakes the bus later, like plugging in). ESPHome already re-sends every
+#  entity's current state when HA reconnects; this package makes that state
+#  survive a reboot too, and timestamps it:
+#
+#    * key values are mirrored into flash-backed globals on every change
+#      (esp32 preferences batch writes, so no flash wear concern)
+#    * at boot they are published back into the same entities
+#    * "Leaf Last Seen" (timestamp) says how old the data is; it uses the
+#      board's `rtc_time` clock (see the board package)
+#
+#  Needs in the main config:  wifi.reboot_timeout: 0s and api.reboot_timeout: 0s,
+#  otherwise ESPHome reboots the board every 15 min while away from home.
+# =============================================================================
+
+# The clock (`rtc_time`) is defined by the board package: Home Assistant time,
+# free-running between syncs (the dongle has no RTC chip).
+
+globals:
+  - id: p_soc
+    type: float
+    restore_value: true
+    initial_value: 'NAN'
+  - id: p_gids
+    type: float
+    restore_value: true
+    initial_value: 'NAN'
+  - id: p_soh
+    type: float
+    restore_value: true
+    initial_value: 'NAN'
+  - id: p_pack_voltage
+    type: float
+    restore_value: true
+    initial_value: 'NAN'
+  - id: p_plugged
+    type: bool
+    restore_value: true
+    initial_value: 'false'
+  - id: p_charging
+    type: bool
+    restore_value: true
+    initial_value: 'false'
+  - id: p_last_seen
+    type: uint32_t          # unix epoch of the last EV-CAN frame, 0 = never
+    restore_value: true
+    initial_value: '0'
+
+sensor:
+  - id: !extend leaf_soc
+    on_value:
+      - globals.set: { id: p_soc, value: !lambda 'return x;' }
+  - id: !extend leaf_gids
+    on_value:
+      - globals.set: { id: p_gids, value: !lambda 'return x;' }
+  - id: !extend leaf_soh
+    on_value:
+      - globals.set: { id: p_soh, value: !lambda 'return x;' }
+  - id: !extend leaf_pack_voltage
+    on_value:
+      - globals.set: { id: p_pack_voltage, value: !lambda 'return x;' }
+
+  - platform: template
+    id: leaf_last_seen
+    name: "Leaf Last Seen"
+    device_class: timestamp
+    accuracy_decimals: 0
+    update_interval: never
+    icon: mdi:clock-check-outline
+
+binary_sensor:
+  - id: !extend leaf_plugged_in
+    on_state:
+      - globals.set: { id: p_plugged, value: !lambda 'return x;' }
+  - id: !extend leaf_charging
+    on_state:
+      - globals.set: { id: p_charging, value: !lambda 'return x;' }
+  - id: !extend leaf_car_awake
+    # Stamp "last seen" when the bus goes quiet (the moment the parked values
+    # became final) and keep it fresh once a minute while awake (interval below).
+    on_release:
+      - script.execute: leaf_stamp_last_seen
+
+script:
+  - id: leaf_stamp_last_seen
+    mode: single
+    then:
+      - lambda: |-
+          auto now = id(rtc_time).now();
+          if (!now.is_valid()) {
+            ESP_LOGW("leaf_persist", "no valid time yet, last-seen not stamped");
+            return;
+          }
+          // Back-date by how long ago the last frame actually arrived.
+          uint32_t age_s = (millis() - id(leaf_last_frame_millis)) / 1000;
+          id(p_last_seen) = (uint32_t) now.timestamp - age_s;
+          id(leaf_last_seen).publish_state(id(p_last_seen));
+
+interval:
+  - interval: 60s
+    then:
+      - if:
+          condition:
+            binary_sensor.is_on: leaf_car_awake
+          then:
+            - script.execute: leaf_stamp_last_seen
+
+esphome:
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          if (id(p_last_seen) == 0) {
+            ESP_LOGI("leaf_persist", "no stored state yet");
+            return;
+          }
+          ESP_LOGI("leaf_persist", "restoring last-known state: SOC %.0f%%, GIDs %.0f, plugged %d, charging %d, seen @%u",
+                   id(p_soc), id(p_gids), (int) id(p_plugged), (int) id(p_charging), (unsigned) id(p_last_seen));
+          if (!std::isnan(id(p_soc))) id(leaf_soc).publish_state(id(p_soc));
+          if (!std::isnan(id(p_gids))) id(leaf_gids).publish_state(id(p_gids));
+          if (!std::isnan(id(p_soh))) id(leaf_soh).publish_state(id(p_soh));
+          if (!std::isnan(id(p_pack_voltage))) id(leaf_pack_voltage).publish_state(id(p_pack_voltage));
+          id(leaf_plugged_in).publish_state(id(p_plugged));
+          id(leaf_charging).publish_state(id(p_charging));
+          id(leaf_last_seen).publish_state(id(p_last_seen));
