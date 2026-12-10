@@ -26,9 +26,17 @@ The decoding is listed frame by frame in
 [`docs/leaf-ev-can-ids.md`](docs/leaf-ev-can-ids.md); the command sequences
 are in [`docs/leaf-commands.md`](docs/leaf-commands.md).
 
-## Build and flash
+## Install
 
-Needs ESPHome 2025.7 or newer (built and run with 2025.7.5).
+**Prebuilt:** open the [web installer](https://kk6axq.github.io/esp32-obd-dongle/)
+in Chrome or Edge, connect the dongle by USB-C, install "Leaf TCU" and enter
+your Wi-Fi details when asked. Home Assistant then discovers the device. The
+prebuilt image (`leaf-tcu.factory.yaml`) has no passwords compiled in: Home
+Assistant generates the API encryption key when you add it, over-the-air
+updates are not password-protected, and there is no fallback access point,
+so Wi-Fi can only be changed over USB from the installer page.
+
+**From source,** with your own keys and passwords. Needs ESPHome 2025.7 or newer (built and run with 2025.7.5).
 
 ```bash
 cd firmware/leaf-tcu
@@ -50,8 +58,10 @@ To put several dongles on one network, give each its own `name:` in the
 ## Layout
 
 ```
-leaf-tcu.yaml                 main config: Wi-Fi, API, OTA, web server, LED
+leaf-tcu.yaml                 main config for building yourself: Wi-Fi, API, OTA from secrets.yaml
+leaf-tcu.factory.yaml         same firmware without secrets, for the web installer
 packages/
+  base.yaml                   boot blink, web server, logging, LED
   board_xiao_c6.yaml          ESP32-C6, LED, antenna switch, clock
   can_ev.yaml                 EV-CAN (esp32_twai), bus statistics, can_send action
   leaf_telemetry.yaml         frame decoding -> sensors

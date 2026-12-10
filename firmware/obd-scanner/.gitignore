@@ -1,0 +1,9 @@
+.pio/
+build/
+managed_components/
+dependencies.lock
+sdkconfig
+sdkconfig.*
+!sdkconfig.defaults
+host_test/build/
+__pycache__/

@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>esp32-obd-dongle firmware installer</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --card: #ffffff; --ink: #1b1d1f; --muted: #5d6368;
+    --line: #dcdad3; --accent: #0b6e4f; --accent-ink: #ffffff; --warn: #8a5a00;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141617; --card: #1d2022; --ink: #e9e7e2; --muted: #9aa0a6;
+            --line: #2f3437; --accent: #3fbf8f; --accent-ink: #08130f; --warn: #e0b050; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 48px 20px 64px; }
+  h1 { font-size: 1.9rem; letter-spacing: -0.02em; margin: 0 0 6px; }
+  .lede { color: var(--muted); margin: 0 0 28px; max-width: 60ch; }
+  .version { font: 0.85rem ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }
+  .grid { display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+          padding: 22px; display: flex; flex-direction: column; }
+  .card h2 { margin: 0 0 4px; font-size: 1.25rem; }
+  .card .for { color: var(--muted); font-size: 0.92rem; margin: 0 0 12px; }
+  .card ul { margin: 0 0 18px; padding-left: 1.1em; flex: 1; }
+  .card li { margin: 4px 0; }
+  .card .meta { font-size: 0.82rem; color: var(--muted); margin-top: 10px; }
+  button.install { font: inherit; font-weight: 600; background: var(--accent); color: var(--accent-ink);
+          border: 0; border-radius: 8px; padding: 12px 18px; cursor: pointer; width: 100%; }
+  button.install:disabled { opacity: 0.45; cursor: not-allowed; }
+  .note { border-left: 3px solid var(--line); padding: 2px 0 2px 14px; margin: 26px 0; color: var(--muted); }
+  .note.warn { border-color: var(--warn); color: var(--ink); }
+  h3 { margin: 34px 0 8px; font-size: 1.05rem; }
+  ol { padding-left: 1.3em; } ol li { margin: 6px 0; }
+  a { color: var(--accent); }
+  code { font: 0.9em ui-monospace, SFMono-Regular, Menlo, monospace; }
+  footer { margin-top: 44px; color: var(--muted); font-size: 0.88rem; }
+  [hidden] { display: none !important; }
+</style>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+</head>
+<body>
+<main>
+  <h1>Firmware installer</h1>
+  <p class="lede">Flash an <a href="https://github.com/kk6axq/esp32-obd-dongle">esp32-obd-dongle</a>
+    from the browser over USB-C. Nothing to install.
+    <span class="version" id="version"></span></p>
+
+  <div class="note warn" id="unsupported" hidden>
+    This browser cannot talk to USB serial devices. Use Chrome or Edge on a
+    computer (not a phone), or build and flash from source.
+  </div>
+
+  <div class="grid">
+    <section class="card">
+      <h2>Leaf TCU</h2>
+      <p class="for">Nissan Leaf, 2013&ndash;2015</p>
+      <ul>
+        <li>Remote climate start/stop and charge start</li>
+        <li>Battery, charging and climate state in Home Assistant</li>
+        <li>Wi-Fi is set up on this page right after flashing</li>
+      </ul>
+      <esp-web-install-button manifest="manifest-leaf-tcu.json" data-fw="leaf-tcu">
+        <button slot="activate" class="install">Install Leaf TCU</button>
+        <span slot="unsupported"></span><span slot="not-allowed"></span>
+      </esp-web-install-button>
+      <p class="meta" data-meta="leaf-tcu"></p>
+    </section>
+
+    <section class="card">
+      <h2>OBD Scanner</h2>
+      <p class="for">Any car with CAN-based OBD-II</p>
+      <ul>
+        <li>Read and clear trouble codes from a phone browser, no app</li>
+        <li>Bluetooth LE and Wi-Fi ELM327 interface for OBD apps</li>
+        <li>No setup: join the <code>OBD-Scanner-xxxx</code> network</li>
+      </ul>
+      <esp-web-install-button manifest="manifest-obd-scanner.json" data-fw="obd-scanner">
+        <button slot="activate" class="install">Install OBD Scanner</button>
+        <span slot="unsupported"></span><span slot="not-allowed"></span>
+      </esp-web-install-button>
+      <p class="meta" data-meta="obd-scanner"></p>
+    </section>
+  </div>
+
+  <h3>How</h3>
+  <ol>
+    <li>Take the dongle out of the car and connect its USB-C port to this computer.</li>
+    <li>Press an install button and pick the port named <em>USB JTAG/serial debug unit</em>.
+        If no port appears, unplug, hold the small <strong>B</strong> (boot) button on the
+        XIAO, plug back in, release, and try again.</li>
+    <li>Leaf TCU only: when flashing finishes, enter your home Wi-Fi details when asked.
+        To change them later, reconnect the dongle here and press the button again.</li>
+    <li>Unplug and put the dongle in the car's OBD-II port.</li>
+  </ol>
+
+  <div class="note">
+    The prebuilt Leaf TCU image contains no passwords: Home Assistant creates the API
+    encryption key when you add the device, and firmware updates over Wi-Fi are not
+    password-protected. If you would rather set your own, build it from source as described in the
+    <a href="https://github.com/kk6axq/esp32-obd-dongle/tree/main/firmware/leaf-tcu">firmware README</a>.
+    Installing replaces whatever firmware is on the dongle; you can switch between the two at any time.
+  </div>
+
+  <footer>
+    Images are built by GitHub Actions from the
+    <a href="https://github.com/kk6axq/esp32-obd-dongle">public source</a>.
+    Flashing uses <a href="https://esphome.github.io/esp-web-tools/">ESP Web Tools</a>.
+    Provided as is, without warranty.
+  </footer>
+</main>
+<script>
+  // Filled in by flasher/make_site.py; null when the page is opened straight from the repo.
+  const SITE = /*SITE_INFO*/null;
+  if (!("serial" in navigator)) document.getElementById("unsupported").hidden = false;
+  document.querySelectorAll("esp-web-install-button").forEach((el) => {
+    const key = el.dataset.fw;
+    const fw = SITE && SITE.firmwares[key];
+    const meta = document.querySelector(`[data-meta="${key}"]`);
+    if (fw) {
+      meta.textContent = `${(fw.size / 1024).toFixed(0)} kB image`;
+    } else {
+      el.querySelector("button").disabled = true;
+      meta.textContent = SITE ? "Not available in this build." : "No firmware images next to this page; see flasher/README.md.";
+    }
+  });
+  if (SITE) document.getElementById("version").textContent = "Build " + SITE.version;
+</script>
+</body>
+</html>

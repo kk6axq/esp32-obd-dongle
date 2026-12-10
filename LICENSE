@@ -4,6 +4,7 @@ LICENSES/.
   hardware/                 CC-BY-SA-4.0       (PCB design files, enclosure)
   firmware/leaf-tcu/        GPL-3.0-or-later   (ESPHome configuration and component)
   firmware/obd-scanner/     MIT
+  flasher/, .github/        MIT
   docs/, README files       CC-BY-SA-4.0
 
 Third-party material and the notices that go with it:

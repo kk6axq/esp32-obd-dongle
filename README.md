@@ -8,7 +8,7 @@ transceivers, with two firmwares to choose from:
 - **[OBD scanner](firmware/obd-scanner/)** — a general diagnostic tool for
   any CAN-based OBD-II car: a Bluetooth LE ELM327-style adapter for phone
   apps, plus a built-in web page that reads and clears trouble codes with no
-  app at all. *Still in progress: not in the repository yet.*
+  app at all.
 
 <p align="center">
   <img src="docs/images/pcb-top.png" width="48%" alt="Board render">
@@ -39,10 +39,11 @@ fabrication outputs, the bill of materials and assembly notes are in
 | Does | Start/stop climate, start charge, ~60 sensors, CAN recording | Read and clear codes, readiness monitors, freeze frame, live data, VIN; ELM327 emulation for apps |
 | Built with | ESPHome | ESP-IDF via PlatformIO |
 | Stays plugged in | Yes | While you are using it |
-| Tested | On one 2015 Leaf, in daily use | Host-side tests and a firmware build only; see its README |
+| Tested | On one 2015 Leaf, in daily use | Protocol code against a simulated vehicle (747 host-side checks) and a firmware build; not yet on a car. See its README |
 
-Both flash over the XIAO's USB-C port, and you can switch between them at any
-time.
+Both flash over the XIAO's USB-C port, from the
+[web installer](https://kk6axq.github.io/esp32-obd-dongle/) or from source,
+and you can switch between them at any time.
 
 ### Leaf TCU in one paragraph
 
@@ -58,7 +59,7 @@ Details, setup and model-year notes: [`firmware/leaf-tcu/`](firmware/leaf-tcu/).
 ### OBD scanner in one paragraph
 
 Plug it in, join the `OBD-Scanner-xxxx` Wi-Fi network on your phone, and a
-page opens by itself (captive portal) with a Scan button: stored, pending and
+page opens by itself (captive portal). Connect, press Scan, and you get stored, pending and
 permanent trouble codes with descriptions, check-engine-light status,
 readiness monitors, freeze-frame data, live sensor values, and a
 clear-codes action. Alternatively, connect an OBD app over Bluetooth LE or
@@ -72,7 +73,9 @@ git clone --recurse-submodules https://github.com/kk6axq/esp32-obd-dongle.git
 ```
 
 1. Build a dongle: [`hardware/README.md`](hardware/README.md).
-2. Pick a firmware and follow its README to build and flash over USB-C.
+2. Flash a firmware. The quick way is the **[web installer](https://kk6axq.github.io/esp32-obd-dongle/)**:
+   connect the dongle by USB-C and press a button (Chrome or Edge on a
+   computer). Or build from source by following the firmware's README.
 3. Plug it into the OBD-II port, usually under the dashboard on the
    driver's side.
 
@@ -82,10 +85,11 @@ This is a hobby project that connects a radio to a vehicle's internal network.
 A few things follow from that, and are worth reading once:
 
 - **It can transmit on the car's CAN bus.** The Leaf firmware sends only its
-  wake and command frames, and only when asked. The OBD scanner's web page
-  sends only standard diagnostic requests; its ELM327 interface, like any
-  ELM327 adapter, will send whatever a connected app tells it to. Neither
-  transmits on its own initiative.
+  wake and command frames, and only when asked. The OBD scanner's scan,
+  live-data and clear functions send only standard diagnostic requests; its
+  ELM327 interface (Bluetooth, TCP and the page's raw console), like any
+  ELM327 adapter, sends whatever it is told to. Neither firmware transmits on
+  its own initiative.
 - **Whoever can reach the radio can use it.** For the Leaf firmware that
   means your Home Assistant and your Wi-Fi: keep the API key private. For the
   OBD scanner it means anyone within Bluetooth or Wi-Fi range while it is
@@ -117,6 +121,7 @@ hardware/
 firmware/
   leaf-tcu/         ESPHome firmware for the Nissan Leaf
   obd-scanner/      ESP-IDF firmware: BLE ELM327 + web code scanner
+flasher/            web installer page; built and published by GitHub Actions
 docs/images/        renders used in the READMEs
 LICENSES/           full licence texts
 AGENTS.md           orientation for AI coding agents

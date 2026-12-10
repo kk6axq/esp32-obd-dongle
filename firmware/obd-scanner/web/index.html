@@ -1,0 +1,1392 @@
+<!doctype html>
+<!--
+  SPDX-License-Identifier: MIT
+  Copyright (c) 2026 Lukas Severinghaus
+
+  Web scanner for the OBD-II dongle. One file, no external resources: the
+  phone has no internet connection while it is on the dongle's access point.
+  For UI work without hardware, run tools/mock_server.py.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>OBD Scanner</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  --bg: #f3f2ee;
+  --card: #ffffff;
+  --ink: #1a1c1e;
+  --muted: #62676d;
+  --line: #dcdad3;
+  --accent: #0e5a78;
+  --accent-ink: #ffffff;
+  --good: #17734a;
+  --warn: #a8540a;
+  --bad: #b3261e;
+  --chip: #eef0f1;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Roboto Mono", monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111315;
+    --card: #1a1d20;
+    --ink: #e8e9eb;
+    --muted: #9aa0a7;
+    --line: #2d3237;
+    --accent: #72c7e2;
+    --accent-ink: #06202b;
+    --good: #5fce97;
+    --warn: #f0a44b;
+    --bad: #ff8a80;
+    --chip: #24282c;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 16px/1.45 var(--sans);
+  padding: 0 max(12px, env(safe-area-inset-right)) 48px max(12px, env(safe-area-inset-left));
+}
+main { max-width: 720px; margin: 0 auto; }
+header.top {
+  max-width: 720px; margin: 0 auto;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 18px 2px 12px;
+}
+header.top h1 { font-size: 1.15rem; margin: 0; letter-spacing: 0.01em; }
+.pill {
+  font-size: 0.8rem; padding: 4px 10px; border-radius: 999px;
+  border: 1px solid var(--line); color: var(--muted); white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 6px;
+}
+.pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.pill.ok { color: var(--good); border-color: currentColor; }
+.pill.ok::before { background: var(--good); }
+.pill.busy { color: var(--warn); border-color: currentColor; }
+.pill.busy::before { background: var(--warn); }
+
+section, details.card {
+  background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  padding: 16px; margin: 0 0 12px;
+}
+h2 { font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 0 0 12px; font-weight: 600; }
+h3 { font-size: 0.95rem; margin: 18px 0 6px; display: flex; align-items: baseline; gap: 8px; }
+h3 .count { color: var(--muted); font-weight: 400; font-size: 0.85rem; }
+p { margin: 0 0 10px; }
+.muted { color: var(--muted); }
+.small { font-size: 0.85rem; }
+[hidden] { display: none !important; }
+
+button {
+  font: inherit; font-weight: 600; color: var(--ink);
+  min-height: 48px; padding: 0 18px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--card);
+  cursor: pointer; touch-action: manipulation;
+}
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+button.danger { color: var(--bad); border-color: currentColor; }
+button:disabled { opacity: 0.5; cursor: default; }
+button:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.row.spread { justify-content: space-between; }
+.grow { flex: 1 1 auto; }
+
+.banner {
+  border: 1px solid var(--warn); color: var(--warn); border-radius: 10px;
+  padding: 10px 12px; margin: 0 0 12px; font-size: 0.92rem; background: var(--card);
+}
+.banner.error { border-color: var(--bad); color: var(--bad); }
+
+dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 0; }
+dl.facts dt { color: var(--muted); }
+dl.facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.mono { font-family: var(--mono); }
+
+.lamp { display: flex; align-items: center; gap: 10px; font-weight: 600; margin: 4px 0 2px; }
+.lamp i { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--muted); flex: none; }
+.lamp.on { color: var(--warn); }
+.lamp.on i { background: var(--warn); border-color: var(--warn); box-shadow: 0 0 0 4px color-mix(in srgb, var(--warn) 25%, transparent); }
+.lamp.off { color: var(--good); }
+.lamp.off i { border-color: var(--good); }
+
+ul.codes { list-style: none; margin: 0; padding: 0; }
+ul.codes li { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+ul.codes li:first-child { border-top: 0; }
+.code {
+  font: 600 1rem var(--mono); background: var(--chip); border-radius: 6px;
+  padding: 3px 8px; align-self: start; letter-spacing: 0.03em;
+}
+.codes .what { min-width: 0; }
+.codes .meta { grid-column: 2; color: var(--muted); font-size: 0.82rem; }
+.none { color: var(--muted); padding: 4px 0 2px; }
+
+table.kv { width: 100%; border-collapse: collapse; }
+table.kv td { padding: 7px 0; border-top: 1px solid var(--line); vertical-align: baseline; }
+table.kv tr:first-child td { border-top: 0; }
+table.kv td:last-child { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; padding-left: 12px; }
+.mark-ok { color: var(--good); }
+.mark-wait { color: var(--warn); }
+
+#live-pick { margin-top: 12px; }
+#live-pick > summary { cursor: pointer; color: var(--accent); font-weight: 600; padding: 10px 0; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 0; }
+.chips label {
+  display: inline-flex; align-items: center; min-height: 40px; padding: 0 12px;
+  border: 1px solid var(--line); border-radius: 999px; font-size: 0.88rem; cursor: pointer; user-select: none;
+}
+.chips input { position: absolute; opacity: 0; pointer-events: none; }
+.chips label:has(input:checked) { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.chips label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.tile { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px 8px; min-width: 0; }
+.tile .name { font-size: 0.78rem; color: var(--muted); min-height: 2.2em; line-height: 1.15; }
+.tile .value { font-size: 1.7rem; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.tile .unit { font-size: 0.85rem; color: var(--muted); font-weight: 400; margin-left: 4px; }
+.tile svg { display: block; width: 100%; height: 28px; margin-top: 4px; }
+.tile polyline { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+
+details.card > summary { cursor: pointer; font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; min-height: 24px; }
+details.card[open] > summary { margin-bottom: 12px; }
+#console-out {
+  font: 0.85rem/1.4 var(--mono); background: var(--chip); border-radius: 8px; padding: 10px;
+  min-height: 6em; max-height: 16em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 8px;
+}
+input[type=text] {
+  font: 1rem var(--mono); min-height: 48px; padding: 0 12px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--card); color: var(--ink); min-width: 0; width: 100%;
+}
+.options label { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; cursor: pointer; }
+.options input { width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--accent); flex: none; }
+
+dialog {
+  border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--ink);
+  max-width: min(440px, calc(100vw - 32px)); padding: 20px;
+}
+dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
+dialog h2 { font-size: 1.05rem; text-transform: none; letter-spacing: 0; color: var(--ink); }
+dialog ul { padding-left: 1.2em; margin: 0 0 14px; }
+dialog li { margin-bottom: 6px; }
+footer { max-width: 720px; margin: 16px auto 0; color: var(--muted); font-size: 0.8rem; text-align: center; }
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>OBD Scanner</h1>
+  <span id="pill" class="pill">Starting</span>
+</header>
+
+<main>
+  <div id="busy" class="banner" hidden></div>
+  <div id="error" class="banner error" hidden></div>
+
+  <section id="vehicle">
+    <h2>Vehicle</h2>
+    <div id="vehicle-none">
+      <p>Switch the ignition on, then connect. The scanner tries the CAN variants of OBD-II in turn.</p>
+      <button id="btn-connect" class="primary">Connect to vehicle</button>
+    </div>
+    <div id="vehicle-info" hidden>
+      <dl class="facts" id="vehicle-facts"></dl>
+      <div class="row" style="margin-top:14px">
+        <button id="btn-reconnect">Reconnect</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="codes">
+    <h2>Trouble codes</h2>
+    <div class="row">
+      <button id="btn-scan" class="primary grow" disabled>Scan</button>
+    </div>
+    <div id="scan-result" hidden>
+      <div id="lamp" class="lamp"><i></i><span></span></div>
+      <p id="scan-time" class="muted small"></p>
+      <div id="code-groups"></div>
+      <div class="row" style="margin-top:16px">
+        <button id="btn-save-txt">Save report</button>
+        <button id="btn-save-json">Save as JSON</button>
+        <button id="btn-clear" class="danger">Clear codes…</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="freeze" hidden>
+    <h2>Freeze frame</h2>
+    <p id="freeze-head"></p>
+    <table class="kv" id="freeze-table"></table>
+  </section>
+
+  <section id="readiness" hidden>
+    <h2>Readiness monitors</h2>
+    <div id="readiness-body"></div>
+  </section>
+
+  <section id="live" hidden>
+    <h2>Live data</h2>
+    <div class="row" style="margin-bottom:12px">
+      <button id="btn-live" class="primary">Start</button>
+      <span id="live-note" class="muted small"></span>
+    </div>
+    <div class="tiles" id="live-tiles"></div>
+    <details id="live-pick">
+      <summary>Choose values</summary>
+      <div class="chips" id="live-chips"></div>
+    </details>
+  </section>
+
+  <details class="card" id="console">
+    <summary>Console</summary>
+    <p class="small muted">Talks to the built-in ELM327 interpreter: AT commands or hex requests such as <span class="mono">0100</span>. Requests typed here go to the vehicle as written.</p>
+    <pre id="console-out" aria-live="polite"></pre>
+    <form id="console-form" class="row" autocomplete="off">
+      <input id="console-in" class="grow" type="text" inputmode="text" autocapitalize="characters" spellcheck="false" maxlength="300" placeholder="ATI" aria-label="Command" style="flex-basis:10em">
+      <button type="submit">Send</button>
+    </form>
+  </details>
+
+  <details class="card" id="settings">
+    <summary>Settings and about</summary>
+    <h3 style="margin-top:0">CAN bus</h3>
+    <div class="options" id="bus-options">
+      <label><input type="radio" name="bus" value="obd"><span><b>OBD pins 6 / 14</b><br><span class="muted small">Standard diagnostic CAN. Right for almost every car.</span></span></label>
+      <label><input type="radio" name="bus" value="alt"><span><b>OBD pins 13 / 12</b><br><span class="muted small">Manufacturer-specific pins, for example the EV CAN of a Nissan Leaf. Standard OBD-II requests are usually not answered here.</span></span></label>
+    </div>
+    <h3>Other ways in</h3>
+    <dl class="facts" id="about-elm"></dl>
+    <h3>About</h3>
+    <dl class="facts" id="about-facts"></dl>
+    <p class="small muted" style="margin-top:12px">Open hardware and firmware, MIT license. Code descriptions are short paraphrases of the generic SAE J2012 definitions; manufacturer-specific codes are labelled as such and not interpreted.</p>
+  </details>
+</main>
+
+<footer>Reads and clears emission-related OBD-II codes over CAN.</footer>
+
+<dialog id="clear-dialog">
+  <h2>Clear trouble codes?</h2>
+  <p>This sends OBD service 04 to every control unit. It:</p>
+  <ul>
+    <li>erases stored and pending codes and the freeze frame,</li>
+    <li>switches the check-engine lamp off until a fault is detected again,</li>
+    <li>resets all readiness monitors to “not complete”. The car needs to be driven for a while before an emissions test will accept it.</li>
+  </ul>
+  <p>Permanent codes are not erased; they clear themselves once the fault is gone. Do this with the engine off and the ignition on. Save the report first if you want a record.</p>
+  <div class="row" style="justify-content:flex-end">
+    <button id="clear-cancel">Cancel</button>
+    <button id="clear-confirm" class="danger">Clear codes</button>
+  </div>
+</dialog>
+
+<script>
+"use strict";
+
+// ---------------------------------------------------------------------------
+// Trouble code descriptions
+//
+// Generic codes (SAE J2012 / ISO 15031-6) mean the same on every make.
+// The texts below are short paraphrases. Codes in the manufacturer-specific
+// ranges are never looked up here: the same number means different things
+// on different makes.
+// ---------------------------------------------------------------------------
+
+const DTC_TEXT = new Map();
+
+function defineCodes(lines) {
+  for (const line of lines.trim().split("\n")) {
+    const i = line.indexOf(" ");
+    DTC_TEXT.set(line.slice(0, i), line.slice(i + 1));
+  }
+}
+
+// Families that follow a fixed pattern: consecutive codes for the same
+// component with different fault types.
+function defineFamily(first, subject, faults) {
+  // Family members are numbered in decimal (P0139 is followed by P0140).
+  let n = parseInt(first.slice(1), 10);
+  for (const fault of faults) {
+    if (fault) DTC_TEXT.set(first[0] + String(n).padStart(4, "0"), subject + ": " + fault);
+    n++;
+  }
+}
+
+const SENSOR = ["circuit fault", "signal out of range or implausible", "signal low", "signal high", "signal intermittent"];
+const SOLENOID = ["fault", "performance problem or stuck off", "stuck on", "electrical fault", "intermittent"];
+
+[
+  ["P0070", "Ambient air temperature sensor"],
+  ["P0095", "Intake air temperature sensor 2"],
+  ["P0100", "Mass air flow sensor"],
+  ["P0105", "Manifold pressure / barometric sensor"],
+  ["P0110", "Intake air temperature sensor"],
+  ["P0115", "Engine coolant temperature sensor"],
+  ["P0120", "Throttle / pedal position sensor A"],
+  ["P0180", "Fuel temperature sensor A"],
+  ["P0190", "Fuel rail pressure sensor"],
+  ["P0195", "Engine oil temperature sensor"],
+  ["P0220", "Throttle / pedal position sensor B"],
+  ["P0225", "Throttle / pedal position sensor C"],
+  ["P0325", "Knock sensor 1 (bank 1)"],
+  ["P0330", "Knock sensor 2 (bank 2)"],
+  ["P0335", "Crankshaft position sensor A"],
+  ["P0340", "Camshaft position sensor A, bank 1"],
+  ["P0345", "Camshaft position sensor A, bank 2"],
+  ["P0365", "Camshaft position sensor B, bank 1"],
+  ["P0390", "Camshaft position sensor B, bank 2"],
+  ["P0450", "Evaporative system pressure sensor"],
+  ["P0460", "Fuel level sensor"],
+  ["P0470", "Exhaust pressure sensor"],
+  ["P0550", "Power steering pressure sensor"],
+  ["P0705", "Transmission range sensor"],
+  ["P0710", "Transmission fluid temperature sensor"],
+].forEach(([first, subject]) => defineFamily(first, subject, SENSOR));
+
+// Oxygen sensors: six codes per sensor position.
+[
+  ["P0130", "bank 1 sensor 1"], ["P0136", "bank 1 sensor 2"], ["P0142", "bank 1 sensor 3"],
+  ["P0150", "bank 2 sensor 1"], ["P0156", "bank 2 sensor 2"], ["P0162", "bank 2 sensor 3"],
+].forEach(([first, where]) => defineFamily(first, "Oxygen sensor, " + where,
+  ["circuit fault", "voltage low", "voltage high", "slow response", "no activity", "heater circuit fault"]));
+
+// Oxygen sensor heater control circuits.
+[
+  ["P0030", "bank 1 sensor 1"], ["P0036", "bank 1 sensor 2"], ["P0042", "bank 1 sensor 3"],
+  ["P0050", "bank 2 sensor 1"], ["P0056", "bank 2 sensor 2"], ["P0062", "bank 2 sensor 3"],
+].forEach(([first, where]) => defineFamily(first, "Oxygen sensor heater control, " + where,
+  ["circuit fault", "circuit low", "circuit high"]));
+
+// Per-cylinder families.
+for (let cyl = 1; cyl <= 12; cyl++) {
+  const two = String(cyl).padStart(2, "0");
+  DTC_TEXT.set("P02" + two, "Injector circuit fault, cylinder " + cyl);
+  DTC_TEXT.set("P03" + two, "Misfire detected, cylinder " + cyl);
+  DTC_TEXT.set("P03" + (50 + cyl), "Ignition coil " + "ABCDEFGHIJKL"[cyl - 1] + " primary / secondary circuit fault");
+}
+for (let cyl = 1; cyl <= 8; cyl++) {
+  defineFamily("P0" + (261 + 3 * (cyl - 1)), "Injector, cylinder " + cyl,
+    ["circuit low", "circuit high", "contribution / balance fault"]);
+}
+for (let coil = 0; coil < 6; coil++) {
+  defineFamily("P" + (2300 + 3 * coil), "Ignition coil " + "ABCDEF"[coil] + " primary control",
+    ["circuit low", "circuit high"]);
+}
+
+// Transmission solenoids.
+defineFamily("P0745", "Transmission pressure control solenoid A", SOLENOID);
+["A", "B", "C", "D", "E"].forEach((s, i) =>
+  defineFamily("P0" + (750 + 5 * i), "Shift solenoid " + s, SOLENOID));
+
+defineCodes(`
+P0001 Fuel volume regulator control circuit open
+P0002 Fuel volume regulator control circuit: range or performance
+P0003 Fuel volume regulator control circuit low
+P0004 Fuel volume regulator control circuit high
+P0010 Intake camshaft position actuator circuit fault, bank 1
+P0011 Intake camshaft timing over-advanced or system performance, bank 1
+P0012 Intake camshaft timing over-retarded, bank 1
+P0013 Exhaust camshaft position actuator circuit fault, bank 1
+P0014 Exhaust camshaft timing over-advanced or system performance, bank 1
+P0015 Exhaust camshaft timing over-retarded, bank 1
+P0016 Crankshaft / camshaft position correlation, bank 1 sensor A
+P0017 Crankshaft / camshaft position correlation, bank 1 sensor B
+P0018 Crankshaft / camshaft position correlation, bank 2 sensor A
+P0019 Crankshaft / camshaft position correlation, bank 2 sensor B
+P0020 Intake camshaft position actuator circuit fault, bank 2
+P0021 Intake camshaft timing over-advanced or system performance, bank 2
+P0022 Intake camshaft timing over-retarded, bank 2
+P0023 Exhaust camshaft position actuator circuit fault, bank 2
+P0024 Exhaust camshaft timing over-advanced or system performance, bank 2
+P0025 Exhaust camshaft timing over-retarded, bank 2
+P0068 Manifold pressure / air flow does not agree with throttle position
+P0069 Manifold pressure does not agree with barometric pressure
+P0087 Fuel rail pressure too low
+P0088 Fuel rail pressure too high
+P0089 Fuel pressure regulator performance
+P0090 Fuel pressure regulator control circuit fault
+P0091 Fuel pressure regulator control circuit low
+P0092 Fuel pressure regulator control circuit high
+P0125 Coolant temperature too low for closed-loop fuel control
+P0126 Coolant temperature too low for stable operation
+P0128 Coolant stays below thermostat regulating temperature
+P0129 Barometric pressure too low
+P0168 Fuel temperature too high
+P0169 Incorrect fuel composition
+P0170 Fuel trim fault, bank 1
+P0171 System too lean, bank 1
+P0172 System too rich, bank 1
+P0173 Fuel trim fault, bank 2
+P0174 System too lean, bank 2
+P0175 System too rich, bank 2
+P0176 Fuel composition sensor circuit fault
+P0177 Fuel composition sensor: range or performance
+P0178 Fuel composition sensor circuit low
+P0179 Fuel composition sensor circuit high
+P0200 Injector circuit fault
+P0217 Engine over-temperature
+P0218 Transmission fluid over-temperature
+P0219 Engine overspeed
+P0230 Fuel pump primary circuit fault
+P0231 Fuel pump secondary circuit low
+P0232 Fuel pump secondary circuit high
+P0233 Fuel pump secondary circuit intermittent
+P0234 Turbocharger / supercharger overboost
+P0235 Boost pressure sensor A circuit fault
+P0236 Boost pressure sensor A: range or performance
+P0237 Boost pressure sensor A signal low
+P0238 Boost pressure sensor A signal high
+P0243 Wastegate solenoid A fault
+P0244 Wastegate solenoid A: range or performance
+P0245 Wastegate solenoid A circuit low
+P0246 Wastegate solenoid A circuit high
+P0299 Turbocharger / supercharger underboost
+P0300 Random or multiple cylinder misfire detected
+P0313 Misfire detected with low fuel level
+P0314 Misfire in a single cylinder (cylinder not identified)
+P0315 Crankshaft position system variation not learned
+P0316 Misfire detected during the first 1000 revolutions after start
+P0320 Ignition / distributor engine speed input circuit fault
+P0350 Ignition coil primary / secondary circuit fault
+P0400 Exhaust gas recirculation flow fault
+P0401 Exhaust gas recirculation flow insufficient
+P0402 Exhaust gas recirculation flow excessive
+P0403 Exhaust gas recirculation control circuit fault
+P0404 Exhaust gas recirculation control: range or performance
+P0405 Exhaust gas recirculation sensor A circuit low
+P0406 Exhaust gas recirculation sensor A circuit high
+P0407 Exhaust gas recirculation sensor B circuit low
+P0408 Exhaust gas recirculation sensor B circuit high
+P0409 Exhaust gas recirculation sensor A circuit fault
+P0410 Secondary air injection system fault
+P0411 Secondary air injection: incorrect flow
+P0412 Secondary air injection switching valve A circuit fault
+P0413 Secondary air injection switching valve A circuit open
+P0414 Secondary air injection switching valve A circuit shorted
+P0418 Secondary air injection relay A circuit fault
+P0420 Catalyst efficiency below threshold, bank 1
+P0421 Warm-up catalyst efficiency below threshold, bank 1
+P0422 Main catalyst efficiency below threshold, bank 1
+P0423 Heated catalyst efficiency below threshold, bank 1
+P0424 Heated catalyst temperature below threshold, bank 1
+P0430 Catalyst efficiency below threshold, bank 2
+P0431 Warm-up catalyst efficiency below threshold, bank 2
+P0432 Main catalyst efficiency below threshold, bank 2
+P0433 Heated catalyst efficiency below threshold, bank 2
+P0434 Heated catalyst temperature below threshold, bank 2
+P0440 Evaporative emission system fault
+P0441 Evaporative emission system: incorrect purge flow
+P0442 Evaporative emission system: small leak detected
+P0443 Evaporative purge valve circuit fault
+P0444 Evaporative purge valve circuit open
+P0445 Evaporative purge valve circuit shorted
+P0446 Evaporative vent control circuit fault
+P0447 Evaporative vent control circuit open
+P0448 Evaporative vent control circuit shorted
+P0449 Evaporative vent valve / solenoid circuit fault
+P0455 Evaporative emission system: large leak detected
+P0456 Evaporative emission system: very small leak detected
+P0457 Evaporative emission system leak (fuel cap loose or missing)
+P0458 Evaporative purge valve circuit low
+P0459 Evaporative purge valve circuit high
+P0480 Cooling fan 1 control circuit fault
+P0481 Cooling fan 2 control circuit fault
+P0482 Cooling fan 3 control circuit fault
+P0483 Cooling fan rationality check failed
+P0484 Cooling fan circuit over-current
+P0485 Cooling fan power / ground circuit fault
+P0496 Evaporative system flow while purge is off
+P0497 Evaporative system: low purge flow
+P0498 Evaporative vent valve control circuit low
+P0499 Evaporative vent valve control circuit high
+P0500 Vehicle speed sensor fault
+P0501 Vehicle speed sensor: range or performance
+P0502 Vehicle speed sensor signal low
+P0503 Vehicle speed sensor signal intermittent, erratic or high
+P0504 Brake switch A / B signals do not agree
+P0505 Idle control system fault
+P0506 Idle speed lower than expected
+P0507 Idle speed higher than expected
+P0508 Idle air control circuit low
+P0509 Idle air control circuit high
+P0510 Closed throttle position switch fault
+P0511 Idle air control circuit fault
+P0520 Engine oil pressure sensor / switch circuit fault
+P0521 Engine oil pressure sensor / switch: range or performance
+P0522 Engine oil pressure sensor / switch signal low
+P0523 Engine oil pressure sensor / switch signal high
+P0524 Engine oil pressure too low
+P0530 A/C refrigerant pressure sensor circuit fault
+P0531 A/C refrigerant pressure sensor: range or performance
+P0532 A/C refrigerant pressure sensor signal low
+P0533 A/C refrigerant pressure sensor signal high
+P0534 A/C refrigerant charge loss
+P0560 System voltage fault
+P0561 System voltage unstable
+P0562 System voltage low
+P0563 System voltage high
+P0564 Cruise control multi-function input A circuit fault
+P0571 Brake switch A circuit fault
+P0572 Brake switch A circuit low
+P0573 Brake switch A circuit high
+P0600 Serial communication link fault
+P0601 Control module memory checksum error
+P0602 Control module programming error
+P0603 Control module keep-alive memory error
+P0604 Control module RAM error
+P0605 Control module ROM error
+P0606 Control module processor fault
+P0607 Control module performance
+P0610 Control module vehicle options error
+P0615 Starter relay circuit fault
+P0616 Starter relay circuit low
+P0617 Starter relay circuit high
+P0620 Generator control circuit fault
+P0621 Generator lamp terminal circuit fault
+P0622 Generator field terminal circuit fault
+P0625 Generator field terminal circuit low
+P0626 Generator field terminal circuit high
+P0627 Fuel pump A control circuit open
+P0628 Fuel pump A control circuit low
+P0629 Fuel pump A control circuit high
+P0630 VIN not programmed or does not match
+P0633 Immobilizer key not programmed
+P0638 Throttle actuator control: range or performance, bank 1
+P0639 Throttle actuator control: range or performance, bank 2
+P0641 Sensor reference voltage A circuit open
+P0642 Sensor reference voltage A circuit low
+P0643 Sensor reference voltage A circuit high
+P0645 A/C clutch relay control circuit fault
+P0646 A/C clutch relay control circuit low
+P0647 A/C clutch relay control circuit high
+P0650 Malfunction indicator lamp control circuit fault
+P0651 Sensor reference voltage B circuit open
+P0652 Sensor reference voltage B circuit low
+P0653 Sensor reference voltage B circuit high
+P0654 Engine speed output circuit fault
+P0660 Intake manifold tuning valve control circuit fault, bank 1
+P0685 Engine control module power relay control circuit open
+P0686 Engine control module power relay control circuit low
+P0687 Engine control module power relay control circuit high
+P0688 Engine control module power relay sense circuit open
+P0689 Engine control module power relay sense circuit low
+P0690 Engine control module power relay sense circuit high
+P0691 Cooling fan 1 control circuit low
+P0692 Cooling fan 1 control circuit high
+P0693 Cooling fan 2 control circuit low
+P0694 Cooling fan 2 control circuit high
+P0697 Sensor reference voltage C circuit open
+P0698 Sensor reference voltage C circuit low
+P0699 Sensor reference voltage C circuit high
+P0700 Transmission control system fault (lamp requested by the transmission controller)
+P0701 Transmission control system: range or performance
+P0702 Transmission control system electrical fault
+P0703 Brake switch B circuit fault
+P0704 Clutch switch input circuit fault
+P0715 Input / turbine speed sensor circuit fault
+P0716 Input / turbine speed sensor: range or performance
+P0717 Input / turbine speed sensor: no signal
+P0718 Input / turbine speed sensor signal intermittent
+P0720 Output speed sensor circuit fault
+P0721 Output speed sensor: range or performance
+P0722 Output speed sensor: no signal
+P0723 Output speed sensor signal intermittent
+P0725 Engine speed input circuit fault
+P0726 Engine speed input circuit: range or performance
+P0727 Engine speed input circuit: no signal
+P0728 Engine speed input circuit intermittent
+P0730 Incorrect gear ratio
+P0731 Incorrect ratio in 1st gear
+P0732 Incorrect ratio in 2nd gear
+P0733 Incorrect ratio in 3rd gear
+P0734 Incorrect ratio in 4th gear
+P0735 Incorrect ratio in 5th gear
+P0736 Incorrect ratio in reverse
+P0740 Torque converter clutch circuit fault
+P0741 Torque converter clutch: performance problem or stuck off
+P0742 Torque converter clutch stuck on
+P0743 Torque converter clutch circuit electrical fault
+P0744 Torque converter clutch circuit intermittent
+P0780 Shift fault
+P0781 1-2 shift fault
+P0782 2-3 shift fault
+P0783 3-4 shift fault
+P0784 4-5 shift fault
+P0A08 DC/DC converter status circuit fault
+P0A09 DC/DC converter status circuit low
+P0A0A High-voltage system interlock circuit fault
+P0A0C High-voltage system interlock circuit low
+P0A0D High-voltage system interlock circuit high
+P0A0F Engine failed to start
+P0A1F Battery energy control module fault
+P0A3F Drive motor A position sensor circuit fault
+P0A78 Drive motor A inverter performance
+P0A7F Hybrid battery pack deterioration
+P0A80 Replace hybrid battery pack
+P0A93 Inverter cooling system performance
+P0A94 DC/DC converter performance
+P0AA6 Hybrid battery voltage system isolation fault
+P2002 Particulate filter efficiency below threshold, bank 1
+P2003 Particulate filter efficiency below threshold, bank 2
+P2004 Intake manifold runner control stuck open, bank 1
+P2005 Intake manifold runner control stuck open, bank 2
+P2006 Intake manifold runner control stuck closed, bank 1
+P2007 Intake manifold runner control stuck closed, bank 2
+P2008 Intake manifold runner control circuit open, bank 1
+P2009 Intake manifold runner control circuit low, bank 1
+P2010 Intake manifold runner control circuit high, bank 1
+P2015 Intake manifold runner position sensor: range or performance, bank 1
+P2031 Exhaust gas temperature sensor circuit fault, bank 1 sensor 2
+P2032 Exhaust gas temperature sensor circuit low, bank 1 sensor 2
+P2033 Exhaust gas temperature sensor circuit high, bank 1 sensor 2
+P203F Reductant (AdBlue / DEF) level too low
+P204F Reductant system performance, bank 1
+P207F Reductant quality performance
+P20E8 Reductant pressure too low
+P20EE SCR NOx catalyst efficiency below threshold, bank 1
+P2088 Intake camshaft position actuator control circuit low, bank 1
+P2089 Intake camshaft position actuator control circuit high, bank 1
+P2090 Exhaust camshaft position actuator control circuit low, bank 1
+P2091 Exhaust camshaft position actuator control circuit high, bank 1
+P2092 Intake camshaft position actuator control circuit low, bank 2
+P2093 Intake camshaft position actuator control circuit high, bank 2
+P2094 Exhaust camshaft position actuator control circuit low, bank 2
+P2095 Exhaust camshaft position actuator control circuit high, bank 2
+P2096 Post-catalyst fuel trim too lean, bank 1
+P2097 Post-catalyst fuel trim too rich, bank 1
+P2098 Post-catalyst fuel trim too lean, bank 2
+P2099 Post-catalyst fuel trim too rich, bank 2
+P2100 Throttle actuator motor circuit open
+P2101 Throttle actuator motor: range or performance
+P2102 Throttle actuator motor circuit low
+P2103 Throttle actuator motor circuit high
+P2104 Throttle actuator control: forced idle
+P2105 Throttle actuator control: forced engine shutdown
+P2106 Throttle actuator control: forced limited power
+P2107 Throttle actuator control module processor fault
+P2108 Throttle actuator control module performance
+P2110 Throttle actuator control: forced limited engine speed
+P2111 Throttle actuator stuck open
+P2112 Throttle actuator stuck closed
+P2118 Throttle actuator motor current: range or performance
+P2119 Throttle body: range or performance
+P2122 Pedal position sensor D circuit low
+P2123 Pedal position sensor D circuit high
+P2127 Pedal position sensor E circuit low
+P2128 Pedal position sensor E circuit high
+P2135 Throttle position sensors A / B do not agree
+P2138 Pedal position sensors D / E do not agree
+P2176 Throttle actuator idle position not learned
+P2177 System too lean off idle, bank 1
+P2178 System too rich off idle, bank 1
+P2179 System too lean off idle, bank 2
+P2180 System too rich off idle, bank 2
+P2181 Cooling system performance
+P2187 System too lean at idle, bank 1
+P2188 System too rich at idle, bank 1
+P2189 System too lean at idle, bank 2
+P2190 System too rich at idle, bank 2
+P2195 Oxygen sensor signal stuck lean, bank 1 sensor 1
+P2196 Oxygen sensor signal stuck rich, bank 1 sensor 1
+P2197 Oxygen sensor signal stuck lean, bank 2 sensor 1
+P2198 Oxygen sensor signal stuck rich, bank 2 sensor 1
+P2200 NOx sensor circuit fault, bank 1
+P2201 NOx sensor: range or performance, bank 1
+P2202 NOx sensor circuit low, bank 1
+P2203 NOx sensor circuit high, bank 1
+P2226 Barometric pressure sensor circuit fault
+P2227 Barometric pressure sensor: range or performance
+P2228 Barometric pressure sensor circuit low
+P2229 Barometric pressure sensor circuit high
+P2262 Boost pressure not detected (mechanical fault)
+P2263 Turbocharger / supercharger boost system performance
+P2270 Oxygen sensor signal stuck lean, bank 1 sensor 2
+P2271 Oxygen sensor signal stuck rich, bank 1 sensor 2
+P2272 Oxygen sensor signal stuck lean, bank 2 sensor 2
+P2273 Oxygen sensor signal stuck rich, bank 2 sensor 2
+P2279 Intake air system leak
+P2299 Brake pedal and accelerator pedal positions incompatible
+P2400 Evaporative leak detection pump control circuit open
+P2401 Evaporative leak detection pump control circuit low
+P2402 Evaporative leak detection pump control circuit high
+P2413 Exhaust gas recirculation system performance
+P2422 Evaporative canister vent valve stuck closed
+P242F Particulate filter restricted by ash accumulation
+P2440 Secondary air injection switching valve stuck open, bank 1
+P2441 Secondary air injection switching valve stuck closed, bank 1
+P2452 Particulate filter pressure sensor A circuit fault
+P2453 Particulate filter pressure sensor A: range or performance
+P2454 Particulate filter pressure sensor A circuit low
+P2455 Particulate filter pressure sensor A circuit high
+P2458 Particulate filter regeneration duration
+P2459 Particulate filter regeneration frequency
+P2463 Particulate filter restricted by soot accumulation
+P2502 Charging system voltage fault
+P2503 Charging system voltage low
+P2504 Charging system voltage high
+P2610 Control module engine-off timer performance
+P2646 Rocker arm actuator A: performance problem or stuck off, bank 1
+P2647 Rocker arm actuator A stuck on, bank 1
+P2A00 Oxygen sensor: range or performance, bank 1 sensor 1
+P2A01 Oxygen sensor: range or performance, bank 1 sensor 2
+P2A03 Oxygen sensor: range or performance, bank 2 sensor 1
+P2A04 Oxygen sensor: range or performance, bank 2 sensor 2
+U0001 High-speed CAN bus fault
+U0002 High-speed CAN bus performance
+U0073 Control module communication bus A off
+U0074 Control module communication bus B off
+U0100 Lost communication with engine control module A
+U0101 Lost communication with transmission control module
+U0102 Lost communication with transfer case control module
+U0103 Lost communication with gear shift module
+U0104 Lost communication with cruise control module
+U0105 Lost communication with fuel injector control module
+U0106 Lost communication with glow plug control module
+U0107 Lost communication with throttle actuator control module
+U0109 Lost communication with fuel pump control module
+U0110 Lost communication with drive motor control module
+U0111 Lost communication with battery energy control module A
+U0114 Lost communication with four-wheel drive clutch control module
+U0115 Lost communication with engine control module B
+U0121 Lost communication with anti-lock brake control module
+U0122 Lost communication with vehicle dynamics control module
+U0123 Lost communication with yaw rate sensor module
+U0124 Lost communication with lateral acceleration sensor module
+U0126 Lost communication with steering angle sensor module
+U0127 Lost communication with tire pressure monitor module
+U0128 Lost communication with park brake control module
+U0129 Lost communication with brake system control module
+U0131 Lost communication with power steering control module
+U0132 Lost communication with suspension control module
+U0140 Lost communication with body control module
+U0146 Lost communication with gateway A
+U0151 Lost communication with restraints control module
+U0155 Lost communication with instrument cluster
+U0164 Lost communication with climate control module
+U0167 Lost communication with immobilizer control module
+U0168 Lost communication with vehicle security control module
+U0184 Lost communication with radio
+U0198 Lost communication with telematics control module
+U0199 Lost communication with door control module A
+U0200 Lost communication with door control module B
+U0212 Lost communication with steering column control module
+U0230 Lost communication with rear gate module
+U0235 Lost communication with front distance sensor (cruise control)
+U0293 Lost communication with hybrid powertrain control module
+U0300 Internal control module software incompatibility
+U0301 Software incompatibility with engine control module
+U0401 Invalid data received from engine control module A
+U0402 Invalid data received from transmission control module
+U0415 Invalid data received from anti-lock brake control module
+U0416 Invalid data received from vehicle dynamics control module
+U0420 Invalid data received from power steering control module
+U0422 Invalid data received from body control module
+U0423 Invalid data received from instrument cluster
+U0428 Invalid data received from steering angle sensor module
+U0452 Invalid data received from restraints control module
+`);
+
+const SYSTEMS = { P: "Powertrain", C: "Chassis", B: "Body", U: "Network" };
+const POWERTRAIN_AREAS = {
+  0: "fuel and air metering, auxiliary emission controls",
+  1: "fuel and air metering",
+  2: "fuel and air metering (injector circuit)",
+  3: "ignition system or misfire",
+  4: "auxiliary emission controls",
+  5: "vehicle speed, idle control and auxiliary inputs",
+  6: "computer and output circuits",
+  7: "transmission", 8: "transmission", 9: "transmission",
+  A: "hybrid propulsion",
+};
+
+// Who defines a code: SAE/ISO (the same on every make) or the manufacturer.
+function isGenericCode(code) {
+  const letter = code[0], d = code[1];
+  if (d === "0") return true;
+  if (d === "1") return false;
+  if (d === "2") return letter === "P";
+  // P3000..P33FF are manufacturer-specific, P3400 and up generic. U3xxx is generic.
+  if (letter === "P") return parseInt(code[2], 16) >= 4;
+  return letter === "U";
+}
+
+// Returns { text, generic, system, known }.
+function describeCode(code) {
+  const system = SYSTEMS[code[0]] || "Unknown";
+  const generic = isGenericCode(code);
+  if (!generic) {
+    return { text: "Manufacturer-specific " + system.toLowerCase() + " code. Its meaning depends on the make; look it up for this vehicle.", generic, system, known: false };
+  }
+  const known = DTC_TEXT.get(code);
+  if (known) return { text: known, generic, system, known: true };
+  let text = "Generic " + system.toLowerCase() + " code";
+  if (code[0] === "P" && (code[1] === "0" || code[1] === "2")) {
+    const area = POWERTRAIN_AREAS[code[2]];
+    if (area) text += ": " + area;
+  }
+  return { text: text + ". No description built in.", generic, system, known: false };
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+const $ = (id) => document.getElementById(id);
+
+// Build an element. Text always goes through textContent, never innerHTML:
+// VIN, ECU names and console replies come from the vehicle.
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") el.className = v;
+    else if (v !== false && v != null) el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children) {
+    if (c != null) el.append(c);
+  }
+  return el;
+}
+
+function replaceChildren(el, ...children) {
+  el.textContent = "";
+  el.append(...children.filter((c) => c != null));
+}
+
+class ApiError extends Error {
+  constructor(status, body) {
+    super((body && body.message) || "Request failed (" + status + ")");
+    this.status = status;
+    this.code = body && body.error;
+    this.owner = body && body.owner;
+  }
+}
+
+async function api(method, path, body) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 30000);
+  let res;
+  try {
+    res = await fetch(path, { method, body, signal: ctl.signal, cache: "no-store" });
+  } catch (e) {
+    throw new ApiError(0, { error: "network", message: "The scanner did not answer. Is this device still on its Wi-Fi network?" });
+  } finally {
+    clearTimeout(timer);
+  }
+  const type = res.headers.get("content-type") || "";
+  const data = type.includes("json") ? await res.json() : await res.text();
+  if (!res.ok) throw new ApiError(res.status, typeof data === "object" ? data : null);
+  return data;
+}
+
+const CLIENT_NAMES = { ble: "a Bluetooth client", tcp: "a Wi-Fi (TCP) client" };
+
+function ecuLabel(id) {
+  const known = state.vehicle && state.vehicle.ecus.find((e) => e.id === id);
+  if (known && known.name) return known.name + " (" + id + ")";
+  // Conventional addresses: 7E8 / source 10 engine, 7E9 / source 18 transmission.
+  const src = id.length === 8 ? id.slice(6) : null;
+  if (id === "7E8" || src === "10") return "Engine (" + id + ")";
+  if (id === "7E9" || src === "18") return "Transmission (" + id + ")";
+  return "Control unit " + id;
+}
+
+function formatValue(value, decimals) {
+  return value == null ? "–" : Number(value).toFixed(decimals);
+}
+
+// Region of manufacture from the first VIN character, and the model year
+// where the encoding is dependable (North American VINs).
+function vinNote(vin) {
+  if (!vin || vin.length !== 17) return "";
+  const c = vin[0];
+  let region = "";
+  if ("12345".includes(c)) region = "North America";
+  else if ("JKLMNPR".includes(c)) region = "Asia";
+  else if ("STUVWXYZ".includes(c)) region = "Europe";
+  else if ("89".includes(c)) region = "South America";
+  else if ("67".includes(c)) region = "Oceania";
+  else if ("ABCDEFGH".includes(c)) region = "Africa";
+  let year = "";
+  if ("12345".includes(c)) {
+    const codes = "ABCDEFGHJKLMNPRSTVWXY123456789";
+    const i = codes.indexOf(vin[9]);
+    // The 30-year cycle is disambiguated by position 7: a letter means 2010 or later.
+    if (i >= 0) year = String((/[A-Z]/.test(vin[6]) ? 2010 : 1980) + i);
+  }
+  return [region && "built in " + region, year && "model year " + year].filter(Boolean).join(", ");
+}
+
+// ---------------------------------------------------------------------------
+// State and rendering
+// ---------------------------------------------------------------------------
+
+const state = {
+  status: null,     // last /api/status
+  vehicle: null,    // status.vehicle while connected
+  scan: null,       // last /api/scan result
+  scanTime: null,
+  working: false,   // a request that uses the vehicle bus is in flight
+  live: { running: false, selected: new Set(), history: new Map(), timer: null },
+};
+
+function showError(message) {
+  $("error").hidden = !message;
+  $("error").textContent = message || "";
+}
+
+// Run one bus operation with consistent button state and error display.
+async function busTask(fn) {
+  if (state.working) return;
+  state.working = true;
+  showError("");
+  renderControls();
+  try {
+    await fn();
+  } catch (e) {
+    handleApiError(e);
+  } finally {
+    state.working = false;
+    renderControls();
+  }
+}
+
+function handleApiError(e) {
+  if (e.code === "busy") {
+    if (state.status) state.status.bus.in_use_by = e.owner && e.owner !== "none" ? e.owner : state.status.bus.in_use_by;
+    renderStatus();
+    if (!state.status || !state.status.bus.in_use_by) showError(e.message);
+    return;
+  }
+  if (e.code === "not_connected" || e.code === "bus_error") {
+    state.vehicle = null;
+    if (state.status) state.status.vehicle = null;
+    stopLive();
+    renderVehicle();
+  }
+  showError(e.message);
+}
+
+function applyStatus(status) {
+  state.status = status;
+  state.vehicle = status.vehicle;
+  renderStatus();
+  renderVehicle();
+  renderAbout();
+}
+
+function renderStatus() {
+  const s = state.status;
+  const pill = $("pill");
+  const owner = s && s.bus.in_use_by;
+  $("busy").hidden = !owner;
+  if (owner) {
+    $("busy").textContent = "The CAN bus is in use by " + (CLIENT_NAMES[owner] || "another client") +
+      ". The scanner page is paused until that app disconnects or stops polling.";
+    pill.className = "pill busy";
+    pill.textContent = "Bus in use";
+  } else if (state.vehicle) {
+    pill.className = "pill ok";
+    pill.textContent = "Connected";
+  } else {
+    pill.className = "pill";
+    pill.textContent = s ? "Not connected" : "Offline";
+  }
+  renderControls();
+}
+
+function renderControls() {
+  const blocked = state.working || !!(state.status && state.status.bus.in_use_by) || !state.status;
+  const connected = !!state.vehicle;
+  $("btn-connect").disabled = blocked;
+  $("btn-connect").textContent = state.working && !connected ? "Connecting…" : "Connect to vehicle";
+  $("btn-reconnect").disabled = blocked;
+  $("btn-scan").disabled = blocked || !connected;
+  $("btn-clear").disabled = blocked || !connected;
+  $("btn-live").disabled = (blocked && !state.live.running) || !connected;
+  for (const input of document.querySelectorAll("#bus-options input")) input.disabled = blocked;
+}
+
+function renderVehicle() {
+  const v = state.vehicle;
+  $("vehicle-none").hidden = !!v;
+  $("vehicle-info").hidden = !v;
+  $("live").hidden = !v || v.pids.length === 0;
+  if (!v) return;
+
+  const facts = [];
+  const add = (k, ...val) => facts.push(h("dt", null, k), h("dd", null, ...val));
+  add("Protocol", v.protocol);
+  if (v.vin) {
+    const note = vinNote(v.vin);
+    add("VIN", h("span", { class: "mono" }, v.vin), note ? h("div", { class: "muted small" }, note) : null);
+  } else {
+    add("VIN", h("span", { class: "muted" }, "not reported"));
+  }
+  add("Control units", ...v.ecus.map((e) =>
+    h("div", null, ecuLabel(e.id), e.calibration ? h("span", { class: "muted small" }, " · calibration " + e.calibration) : null)));
+  replaceChildren($("vehicle-facts"), ...facts);
+  renderLiveChips();
+}
+
+function renderAbout() {
+  const s = state.status;
+  if (!s) return;
+  replaceChildren($("about-facts"),
+    h("dt", null, "Firmware"), h("dd", null, s.firmware),
+    h("dt", null, "Wi-Fi network"), h("dd", null, s.ssid),
+    h("dt", null, "Clients"), h("dd", null,
+      s.clients.wifi + " on Wi-Fi" + (s.clients.ble ? ", Bluetooth app connected" : "") + (s.clients.tcp ? ", TCP app connected" : "")));
+  replaceChildren($("about-elm"),
+    h("dt", null, "Bluetooth LE"), h("dd", null, s.elm327.ble_name ? "ELM327, device name “" + s.elm327.ble_name + "”" : "disabled"),
+    h("dt", null, "Wi-Fi ELM327"), h("dd", null, s.elm327.tcp_port ? location.hostname + ", port " + s.elm327.tcp_port : "disabled"));
+  for (const input of document.querySelectorAll("#bus-options input")) input.checked = input.value === s.bus.selected;
+}
+
+// --- Scan results -----------------------------------------------------------
+
+const GROUPS = [
+  { key: "stored", title: "Stored", hint: "Confirmed faults. These switch the check-engine lamp on." },
+  { key: "pending", title: "Pending", hint: "Seen during the current or last drive cycle, not yet confirmed." },
+  { key: "permanent", title: "Permanent", hint: "Cannot be cleared with a tool. They disappear once the control unit has verified the repair." },
+];
+
+function codeItem(d) {
+  const info = describeCode(d.code);
+  return h("li", null,
+    h("span", { class: "code" }, d.code),
+    h("span", { class: "what" }, info.text),
+    h("span", { class: "meta" }, ecuLabel(d.ecu) + " · " + info.system + (info.generic ? "" : " · manufacturer-specific")));
+}
+
+function renderScan() {
+  const scan = state.scan;
+  $("scan-result").hidden = !scan;
+  $("freeze").hidden = !scan || !scan.freeze_frame;
+  $("readiness").hidden = !scan;
+  if (!scan) return;
+
+  $("lamp").className = "lamp " + (scan.mil ? "on" : "off");
+  $("lamp").lastElementChild.textContent = scan.mil ? "Check-engine lamp is commanded on" : "Check-engine lamp is off";
+  $("scan-time").textContent = "Scanned " + state.scanTime.toLocaleTimeString() + ". Control units report " +
+    scan.dtc_count + " confirmed code" + (scan.dtc_count === 1 ? "" : "s") + ".";
+
+  const groups = [];
+  for (const g of GROUPS) {
+    const list = scan[g.key];
+    groups.push(h("h3", null, g.title, h("span", { class: "count" }, list ? String(list.length) : "")));
+    if (list === null) {
+      groups.push(h("div", { class: "none" }, "Not supported by this vehicle."));
+    } else if (list.length === 0) {
+      groups.push(h("div", { class: "none" }, "None."));
+    } else {
+      groups.push(h("p", { class: "muted small" }, g.hint));
+      groups.push(h("ul", { class: "codes" }, ...list.map(codeItem)));
+    }
+  }
+  replaceChildren($("code-groups"), ...groups);
+
+  const ff = scan.freeze_frame;
+  if (ff) {
+    replaceChildren($("freeze-head"), "Conditions recorded when ", h("span", { class: "code" }, ff.dtc),
+      " was set (" + ecuLabel(ff.ecu) + ").");
+    replaceChildren($("freeze-table"), ...ff.values.map((v) =>
+      h("tr", null, h("td", null, v.name), h("td", null, formatValue(v.value, v.decimals) + (v.unit ? " " + v.unit : "")))));
+  }
+
+  const blocks = [];
+  for (const e of scan.ecus) {
+    if (scan.ecus.length > 1 || e.monitors.length === 0) blocks.push(h("h3", null, ecuLabel(e.ecu)));
+    if (e.monitors.length === 0) {
+      blocks.push(h("div", { class: "none" }, "No monitors reported."));
+      continue;
+    }
+    const waiting = e.monitors.filter((m) => !m.complete).length;
+    blocks.push(h("p", { class: "muted small" },
+      waiting ? waiting + " of " + e.monitors.length + " self-tests have not finished since codes were last cleared."
+              : "All self-tests have completed."));
+    blocks.push(h("table", { class: "kv" }, ...e.monitors.map((m) =>
+      h("tr", null, h("td", null, m.name),
+        h("td", { class: m.complete ? "mark-ok" : "mark-wait" }, m.complete ? "Complete" : "Not complete")))));
+  }
+  replaceChildren($("readiness-body"), ...blocks);
+}
+
+// --- Report -----------------------------------------------------------------
+
+function reportData() {
+  return {
+    generated: new Date().toISOString(),
+    scanned: state.scanTime && state.scanTime.toISOString(),
+    firmware: state.status && state.status.firmware,
+    vehicle: state.vehicle,
+    scan: state.scan,
+    descriptions: Object.fromEntries(
+      ["stored", "pending", "permanent"].flatMap((k) => state.scan[k] || []).map((d) => [d.code, describeCode(d.code).text])),
+  };
+}
+
+function reportText() {
+  const v = state.vehicle, s = state.scan, out = [];
+  out.push("OBD-II scan report", "==================", "");
+  out.push("Scanned:   " + state.scanTime.toLocaleString());
+  if (v) {
+    out.push("VIN:       " + (v.vin || "not reported"));
+    out.push("Protocol:  " + v.protocol);
+    out.push("ECUs:      " + v.ecus.map((e) => ecuLabel(e.id)).join(", "));
+  }
+  out.push("MIL:       " + (s.mil ? "ON" : "off"), "");
+  for (const g of GROUPS) {
+    const list = s[g.key];
+    out.push(g.title + " codes" + (list ? " (" + list.length + ")" : ""));
+    if (list === null) out.push("  not supported by this vehicle");
+    else if (!list.length) out.push("  none");
+    else for (const d of list) out.push("  " + d.code + "  " + describeCode(d.code).text + "  [" + ecuLabel(d.ecu) + "]");
+    out.push("");
+  }
+  if (s.freeze_frame) {
+    out.push("Freeze frame for " + s.freeze_frame.dtc + " [" + ecuLabel(s.freeze_frame.ecu) + "]");
+    for (const x of s.freeze_frame.values) out.push("  " + x.name + ": " + formatValue(x.value, x.decimals) + (x.unit ? " " + x.unit : ""));
+    out.push("");
+  }
+  out.push("Readiness monitors");
+  for (const e of s.ecus) {
+    out.push("  " + ecuLabel(e.ecu) + (e.monitors.length ? "" : ": none reported"));
+    for (const m of e.monitors) out.push("    " + m.name + ": " + (m.complete ? "complete" : "NOT complete"));
+  }
+  out.push("");
+  return out.join("\n");
+}
+
+function download(name, type, text) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = h("a", { href: url, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function reportName(ext) {
+  const stamp = state.scanTime.toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "-");
+  const vin = state.vehicle && state.vehicle.vin ? state.vehicle.vin + "-" : "";
+  return "obd-scan-" + vin + stamp + "." + ext;
+}
+
+// --- Live data --------------------------------------------------------------
+
+const LIVE_MAX = 8;          // one request; matches the firmware limit
+const LIVE_PAUSE_MS = 300;   // between polls
+const LIVE_HISTORY = 60;
+
+function renderLiveChips() {
+  const pids = state.vehicle.pids;
+  const supported = new Set(pids.map((p) => p.pid));
+  let saved = [];
+  try { saved = JSON.parse(localStorage.getItem("live-pids") || "[]"); } catch (e) { /* storage unavailable */ }
+  if (!state.live.selected.size) {
+    const wanted = saved.length ? saved : ["0C", "0D", "05", "42"];
+    for (const p of wanted) if (supported.has(p) && state.live.selected.size < LIVE_MAX) state.live.selected.add(p);
+  }
+  for (const p of [...state.live.selected]) if (!supported.has(p)) state.live.selected.delete(p);
+
+  replaceChildren($("live-chips"), ...pids.map((p) => {
+    const input = h("input", { type: "checkbox", value: p.pid, checked: state.live.selected.has(p.pid) });
+    input.addEventListener("change", () => {
+      if (input.checked && state.live.selected.size >= LIVE_MAX) {
+        input.checked = false;
+        $("live-note").textContent = "At most " + LIVE_MAX + " values at a time.";
+        return;
+      }
+      $("live-note").textContent = "";
+      if (input.checked) state.live.selected.add(p.pid); else state.live.selected.delete(p.pid);
+      try { localStorage.setItem("live-pids", JSON.stringify([...state.live.selected])); } catch (e) { /* ignore */ }
+      renderLiveTiles();
+    });
+    return h("label", null, input, p.name);
+  }));
+  renderLiveTiles();
+}
+
+function renderLiveTiles() {
+  const pids = state.vehicle ? state.vehicle.pids.filter((p) => state.live.selected.has(p.pid)) : [];
+  replaceChildren($("live-tiles"), ...pids.map((p) => {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 100 28");
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("aria-hidden", "true");
+    svg.append(document.createElementNS("http://www.w3.org/2000/svg", "polyline"));
+    return h("div", { class: "tile", id: "tile-" + p.pid },
+      h("div", { class: "name" }, p.name),
+      h("div", { class: "value" }, h("span", { class: "num" }, "–"), h("span", { class: "unit" }, p.unit)),
+      svg);
+  }));
+  for (const p of pids) updateTile(p);
+}
+
+function updateTile(p) {
+  const tile = $("tile-" + p.pid);
+  if (!tile) return;
+  const hist = state.live.history.get(p.pid) || [];
+  const last = hist.length ? hist[hist.length - 1] : null;
+  tile.querySelector(".num").textContent = formatValue(last, p.decimals);
+  const nums = hist.filter((x) => x != null);
+  let points = "";
+  if (nums.length > 1) {
+    const lo = Math.min(...nums), hi = Math.max(...nums), span = hi - lo || 1;
+    points = nums.map((x, i) => (i * 100 / (LIVE_HISTORY - 1)).toFixed(1) + "," + (26 - (x - lo) / span * 24).toFixed(1)).join(" ");
+  }
+  tile.querySelector("polyline").setAttribute("points", points);
+}
+
+async function pollLive() {
+  if (!state.live.running) return;
+  const pids = [...state.live.selected];
+  let wait = LIVE_PAUSE_MS;
+  if (pids.length && !document.hidden && !state.working) {
+    try {
+      const data = await api("POST", "/api/live?pids=" + pids.join(","));
+      $("live-note").textContent = "";
+      for (const v of data.values) {
+        const hist = state.live.history.get(v.pid) || [];
+        hist.push(v.value);
+        if (hist.length > LIVE_HISTORY) hist.shift();
+        state.live.history.set(v.pid, hist);
+        const p = state.vehicle && state.vehicle.pids.find((x) => x.pid === v.pid);
+        if (p) updateTile(p);
+      }
+    } catch (e) {
+      if (e.code === "busy") {
+        // Another client has the bus. Keep trying at a slower pace.
+        $("live-note").textContent = "Paused: bus in use by another client.";
+        wait = 2000;
+      } else {
+        stopLive();
+        handleApiError(e);
+        return;
+      }
+    }
+  }
+  if (state.live.running) state.live.timer = setTimeout(pollLive, wait);
+}
+
+function startLive() {
+  state.live.running = true;
+  $("btn-live").textContent = "Stop";
+  pollLive();
+}
+
+function stopLive() {
+  state.live.running = false;
+  clearTimeout(state.live.timer);
+  $("btn-live").textContent = "Start";
+}
+
+// --- Actions ----------------------------------------------------------------
+
+function connect() {
+  return busTask(async () => {
+    stopLive();
+    state.scan = null;
+    renderScan();
+    applyStatus(await api("POST", "/api/connect"));
+  });
+}
+
+function scan() {
+  return busTask(async () => {
+    $("btn-scan").textContent = "Scanning…";
+    try {
+      state.scan = await api("POST", "/api/scan");
+      state.scanTime = new Date();
+      renderScan();
+    } finally {
+      $("btn-scan").textContent = "Scan";
+    }
+  });
+}
+
+function clearCodes() {
+  return busTask(async () => {
+    const r = await api("POST", "/api/clear?confirm=yes");
+    const refused = r.results.filter((x) => !x.ok);
+    if (refused.length) {
+      showError("Not cleared by " + refused.map((x) => ecuLabel(x.ecu) + " (" + x.reason + ")").join(", ") +
+        ". Try again with the engine off and the ignition on.");
+    }
+    // Show the state after clearing.
+    state.scan = await api("POST", "/api/scan");
+    state.scanTime = new Date();
+    renderScan();
+  });
+}
+
+async function refreshStatus() {
+  if (state.working) return;
+  try {
+    const s = await api("GET", "/api/status");
+    // A request may have started while this one was in flight; its result wins.
+    if (state.working) return;
+    const hadVehicle = !!state.vehicle;
+    applyStatus(s);
+    if (hadVehicle && !state.vehicle) stopLive();
+    if ($("error").textContent.startsWith("The scanner did not answer")) showError("");
+  } catch (e) {
+    if (!state.status) showError(e.message);
+  }
+}
+
+function consolePrint(text) {
+  const out = $("console-out");
+  out.textContent += text;
+  out.scrollTop = out.scrollHeight;
+}
+
+$("btn-connect").addEventListener("click", connect);
+$("btn-reconnect").addEventListener("click", connect);
+$("btn-scan").addEventListener("click", scan);
+$("btn-live").addEventListener("click", () => (state.live.running ? stopLive() : startLive()));
+$("btn-save-txt").addEventListener("click", () => download(reportName("txt"), "text/plain", reportText()));
+$("btn-save-json").addEventListener("click", () => download(reportName("json"), "application/json", JSON.stringify(reportData(), null, 2)));
+$("btn-clear").addEventListener("click", () => $("clear-dialog").showModal());
+$("clear-cancel").addEventListener("click", () => $("clear-dialog").close());
+$("clear-confirm").addEventListener("click", () => { $("clear-dialog").close(); clearCodes(); });
+
+$("console-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const line = $("console-in").value.trim();
+  if (!line) return;
+  $("console-in").value = "";
+  consolePrint("> " + line + "\n");
+  try {
+    const reply = await api("POST", "/api/console", line);
+    // ELM327 replies use carriage returns and end with a ">" prompt.
+    consolePrint(reply.replace(/\r\n?/g, "\n").replace(/\n*>$/, "").replace(/^\n+/, "") + "\n");
+  } catch (e) {
+    consolePrint("(" + e.message + ")\n");
+  }
+});
+
+for (const input of document.querySelectorAll("#bus-options input")) {
+  input.addEventListener("change", () => busTask(async () => {
+    stopLive();
+    try {
+      applyStatus(await api("POST", "/api/settings?bus=" + input.value));
+      state.scan = null;
+      renderScan();
+    } catch (e) {
+      renderAbout();   // put the radio buttons back
+      throw e;
+    }
+  }));
+}
+
+renderControls();
+refreshStatus();
+setInterval(refreshStatus, 4000);
+</script>
+</body>
+</html>

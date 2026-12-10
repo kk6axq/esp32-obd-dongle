@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# =============================================================================
+#  Parts of the main config shared by leaf-tcu.yaml (build it yourself, with
+#  your own secrets) and leaf-tcu.factory.yaml (the prebuilt web-flasher
+#  image): boot blink, web server, logging, LED behaviour.
+# =============================================================================
+
+esphome:
+  on_boot:
+    # Sign of life: PCB LED D1 flashes 3 times as soon as the firmware runs
+    # (before Wi-Fi). Afterwards the LED shows "EV-CAN awake" (interval below).
+    - priority: 600
+      then:
+        - repeat:
+            count: 3
+            then:
+              - output.turn_on: board_led_out
+              - delay: 150ms
+              - output.turn_off: board_led_out
+              - delay: 150ms
+        - lambda: |-
+            id(boot_blink_done) = true;
+
+globals:
+  - id: boot_blink_done
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+web_server:
+  port: 80
+  version: 3
+
+logger:
+  level: DEBUG
+  logs:
+    # The canbus base class logs every frame at DEBUG; at ~1000 frames/s that
+    # would swamp the log, so silence it.
+    canbus: INFO
+
+# PCB LED D1: lit while the EV-CAN is awake (frames seen in the last 10 s).
+interval:
+  - interval: 500ms
+    then:
+      - lambda: |-
+          if (!id(boot_blink_done)) return;
+          bool awake = id(leaf_car_awake).state;
+          if (id(board_led).current_values.is_on() != awake) {
+            auto call = awake ? id(board_led).turn_on() : id(board_led).turn_off();
+            call.perform();
+          }
