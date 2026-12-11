@@ -133,7 +133,8 @@ static void ecu_frame(sim_bus_t *bus, sim_ecu_t *ecu, const can_frame_t *f, bool
             }
             d[0] = (uint8_t)(0x20 | sn);
             memcpy(d + 1, ecu->tx->resp + ecu->tx_pos, n);
-            ecu_send(bus, ecu, t++, d, n + 1);
+            ecu_send(bus, ecu, t, d, n + 1);
+            t += ecu->cf_gap_ms;
             ecu->tx_pos += n;
             ecu->tx_sn = (ecu->tx_sn + 1) & 0x0F;
         }
@@ -301,6 +302,7 @@ sim_ecu_t *sim_add_ecu(sim_bus_t *bus, uint32_t phys_id, uint32_t resp_id)
     ecu->phys_id = phys_id;
     ecu->resp_id = resp_id;
     ecu->delay_ms = 8;
+    ecu->cf_gap_ms = 1;
     ecu->pad = 0xAA;
     return ecu;
 }
