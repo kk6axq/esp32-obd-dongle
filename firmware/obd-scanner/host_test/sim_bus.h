@@ -26,6 +26,7 @@ typedef struct {
     uint32_t phys_id;        // physical request ID this ECU listens on
     uint32_t resp_id;
     uint16_t delay_ms;       // request to first response frame
+    uint16_t cf_gap_ms;      // between consecutive frames of a long answer
     uint8_t  pad;            // padding byte in its frames
     bool     ignore_fc;      // never continues after a first frame
     bool     skip_sn;        // sends a wrong sequence number (fault injection)

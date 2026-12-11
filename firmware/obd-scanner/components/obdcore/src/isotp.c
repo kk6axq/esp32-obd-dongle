@@ -268,6 +268,7 @@ isotp_status_t isotp_transact(canlink_t *link, const isotp_config_t *cfg,
 {
     result->count = 0;
     result->frames = 0;
+    result->first_frame_ms = 0;
     result->last_frame_ms = 0;
 
     // Frames still queued from before this request (late answers to an
@@ -290,6 +291,11 @@ isotp_status_t isotp_transact(canlink_t *link, const isotp_config_t *cfg,
     unsigned waiting = 0;
     uint32_t waiting_deadline = 0;
 
+    // Raw mode: payload bytes still expected after the last first frame.
+    // While a multi-frame message is in progress the gap between frames is
+    // bounded by cf_timeout_ms, not by the (possibly much shorter) idle wait.
+    uint32_t raw_remaining = 0;
+
     for (;;) {
         uint32_t elapsed = canlink_now(link) - start;
         if (elapsed >= deadline || elapsed >= ISOTP_MAX_TRANSACTION_MS) {
@@ -309,7 +315,9 @@ isotp_status_t isotp_transact(canlink_t *link, const isotp_config_t *cfg,
             continue;
         }
         elapsed = canlink_now(link) - start;
-        result->frames++;
+        if (result->frames++ == 0) {
+            result->first_frame_ms = elapsed;
+        }
         result->last_frame_ms = elapsed;
 
         isotp_frame_info_t info = { .kind = ISOTP_FRAME_RAW,
@@ -328,7 +336,15 @@ isotp_status_t isotp_transact(canlink_t *link, const isotp_config_t *cfg,
             if (cfg->max_responses && result->frames >= cfg->max_responses) {
                 break;
             }
-            deadline = elapsed + cfg->idle_timeout_ms;
+            uint8_t raw_pci = f.dlc > 0 ? (f.data[0] & 0xF0) : 0xFF;
+            if (raw_pci == PCI_FF && f.dlc == 8) {
+                uint16_t n = (uint16_t)(((f.data[0] & 0x0F) << 8) | f.data[1]);
+                raw_remaining = n > 7 ? n - 6u : 0;
+            } else if (raw_pci == PCI_CF && raw_remaining > 0) {
+                raw_remaining = raw_remaining > 7 ? raw_remaining - 7u : 0;
+            }
+            deadline = elapsed + (raw_remaining > 0 ? cfg->cf_timeout_ms
+                                                    : cfg->idle_timeout_ms);
             continue;
         }
 

@@ -21,6 +21,7 @@ extern "C" {
 // Longest request in data bytes (sent as a multi-frame message above 7).
 #define ELM_MAX_REQUEST   128
 #define ELM_OUT_BUF       256
+#define ELM_LATENCY_SLOTS 4      // request IDs tracked for adaptive timing
 
 #define ELM_VERSION_STRING  "ELM327 v1.5"
 
@@ -85,6 +86,13 @@ typedef struct {
     uint32_t mask;
 } elm_settings_t;
 
+// Smoothed time to the first response frame for one request ID.
+// ms == 0 means no measurement (the slot is free or was reset).
+typedef struct {
+    uint32_t id;
+    uint16_t ms;
+} elm_latency_t;
+
 typedef struct {
     elm_io_t       io;
     elm_settings_t s;
@@ -101,7 +109,10 @@ typedef struct {
     // State of the request being executed.
     unsigned printed;        // response lines written
     bool     stopped;        // interrupted by the client
-    uint16_t latency_ms;     // smoothed response time, for adaptive timing
+    // Adaptive timing, per request ID: ECUs polled in turn can respond
+    // at very different speeds.
+    elm_latency_t latency[ELM_LATENCY_SLOTS];
+    uint8_t       latency_next;  // slot to replace next (round-robin)
 } elm_t;
 
 void elm_init(elm_t *elm, canlink_t *link, const elm_io_t *io);

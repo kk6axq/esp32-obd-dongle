@@ -136,7 +136,8 @@ static void set_defaults(elm_t *e)
     e->s.protocol = 0;
     e->s.protocol_auto = true;
     e->s.can_priority = DEFAULT_PRIORITY;
-    e->latency_ms = 0;
+    memset(e->latency, 0, sizeof(e->latency));
+    e->latency_next = 0;
     obd_disconnect(&e->obd);
 }
 
@@ -378,18 +379,59 @@ static void print_frame(void *ctx, const can_frame_t *f, const isotp_frame_info_
 
 // --- OBD requests -------------------------------------------------------------
 
+// The adaptive-timing slot for a request ID: the one already holding it,
+// otherwise a free one, otherwise the next one round-robin (cleared).
+static elm_latency_t *latency_slot(elm_t *e, uint32_t id)
+{
+    elm_latency_t *free_slot = NULL;
+    for (unsigned i = 0; i < ELM_LATENCY_SLOTS; i++) {
+        if (e->latency[i].ms != 0 && e->latency[i].id == id) {
+            return &e->latency[i];
+        }
+        if (e->latency[i].ms == 0 && !free_slot) {
+            free_slot = &e->latency[i];
+        }
+    }
+    elm_latency_t *slot = free_slot;
+    if (!slot) {
+        slot = &e->latency[e->latency_next];
+        e->latency_next = (uint8_t)((e->latency_next + 1u) % ELM_LATENCY_SLOTS);
+    }
+    slot->id = id;
+    slot->ms = 0;
+    return slot;
+}
+
 // How long to wait for responses. ATST gives the upper bound. With adaptive
-// timing the wait shrinks towards a small multiple of the response time
-// the vehicle has actually shown, which is what makes polling fast.
-static uint16_t response_window(const elm_t *e)
+// timing the wait shrinks towards a small multiple of the time this request
+// ID's ECU has taken to start answering, which is what makes polling fast.
+// The window is also the wait after the last frame before the prompt, so it
+// is based on the first frame: a long multi-frame reply must not stretch it.
+static uint16_t response_window(const elm_t *e, uint16_t latency_ms)
 {
     uint16_t limit = (uint16_t)(e->s.timeout * 4u);
-    if (e->s.adaptive == 0 || e->latency_ms == 0) {
+    if (e->s.adaptive == 0 || latency_ms == 0) {
         return limit;
     }
-    uint16_t w = e->s.adaptive == 1 ? (uint16_t)(e->latency_ms * 3u + 40u)
-                                    : (uint16_t)(e->latency_ms * 2u + 20u);
+    uint16_t w = e->s.adaptive == 1 ? (uint16_t)(latency_ms * 3u + 40u)
+                                    : (uint16_t)(latency_ms * 2u + 20u);
     return w < limit ? w : limit;
+}
+
+// Raise straight to a slower measurement, decay slowly towards a faster one.
+static void latency_update(elm_latency_t *slot, uint32_t first_frame_ms)
+{
+    uint32_t m = first_frame_ms;
+    if (m == 0) {
+        m = 1;      // 0 means "no measurement"
+    } else if (m > UINT16_MAX) {
+        m = UINT16_MAX;
+    }
+    if (m > slot->ms) {
+        slot->ms = (uint16_t)m;
+    } else {
+        slot->ms = (uint16_t)((3u * slot->ms + m) / 4u);
+    }
 }
 
 static void run_request(elm_t *e, const char *hex, size_t digits)
@@ -422,12 +464,14 @@ static void run_request(elm_t *e, const char *hex, size_t digits)
     }
 
     const bool ext = obd_protocol_is_29bit(e->obd.protocol);
-    const uint16_t window = response_window(e);
+    const uint32_t tx_id = request_id(e, ext);
+    elm_latency_t *latency = latency_slot(e, tx_id);
+    const uint16_t window = response_window(e, latency->ms);
 
     isotp_config_t cfg;
     isotp_config_defaults(&cfg);
     cfg.ext = ext;
-    cfg.tx_id = request_id(e, ext);
+    cfg.tx_id = tx_id;
     receive_filter(e, ext, false, &cfg.rx_id, &cfg.rx_mask);
     cfg.send_fc = e->s.cfc;
     flow_control_config(e, &cfg);
@@ -456,11 +500,9 @@ static void run_request(elm_t *e, const char *hex, size_t digits)
             put_line(e, "NO DATA");
             // Possibly cut short by adaptive timing: start over with the
             // full ATST time on the next request.
-            e->latency_ms = 0;
-        } else if (e->obd.rx.last_frame_ms > e->latency_ms) {
-            e->latency_ms = (uint16_t)e->obd.rx.last_frame_ms;
+            latency->ms = 0;
         } else {
-            e->latency_ms = (uint16_t)((3u * e->latency_ms + e->obd.rx.last_frame_ms) / 4u);
+            latency_update(latency, e->obd.rx.first_frame_ms);
         }
         break;
     case ISOTP_ABORTED:
@@ -682,7 +724,8 @@ static void at_set_protocol(elm_t *e, const char *arg)
     }
     e->s.protocol = (uint8_t)p;
     e->s.protocol_auto = automatic || p == 0;
-    e->latency_ms = 0;
+    memset(e->latency, 0, sizeof(e->latency));
+    e->latency_next = 0;
     obd_disconnect(&e->obd);
     OK(e);
 }

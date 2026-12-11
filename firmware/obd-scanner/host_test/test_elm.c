@@ -4,6 +4,8 @@
 // ELM327 interpreter: exact reply text for command sequences that OBD apps
 // send, checked against the simulated vehicle.
 
+#include <assert.h>
+
 #include "test.h"
 #include "elm327.h"
 
@@ -427,6 +429,127 @@ static void adaptive_timing_recovers_from_a_missed_answer(void)
     CHECK_STR(cmd("010C"), "41 0C 1A F8 \r\r>");
 }
 
+// Answer `req` with `prefix` followed by `n` filler bytes.
+static void long_reply(sim_ecu_t *ecu, const char *req, const char *prefix, size_t n)
+{
+    char hex[2 * 700 + 1];
+    size_t len = strlen(prefix);
+    assert(len + 2 * n < sizeof(hex));
+    memcpy(hex, prefix, len);
+    for (size_t i = 0; i < n; i++) {
+        snprintf(hex + len, 3, "%02X", (unsigned)(i & 0xFF));
+        len += 2;
+    }
+    hex[len] = '\0';
+    sim_reply(ecu, req, hex);
+}
+
+// A battery controller with a slow, 200-byte answer, as Leaf Spy polls it.
+// The time after the last frame must follow how fast the ECU starts to
+// answer, not how long the whole transfer takes.
+static void adaptive_timing_after_a_long_answer(void)
+{
+    vehicle_init(&bus, 500000, false);
+    sim_ecu_t *lbc = sim_add_ecu(&bus, 0x79B, 0x7BB);
+    lbc->delay_ms = 10;
+    lbc->cf_gap_ms = 5;
+    long_reply(lbc, "2102", "6102", 198);     // 1 first + 28 consecutive frames
+    sim_reply(lbc, "2180", "618001");
+    start();
+    quiet();
+    cmd("ATSP6");
+    cmd("ATSH79B");
+    cmd("ATCRA7BB");
+
+    cmd("2102");                               // warm-up, full ATST wait
+    // First frame at 10 ms, last consecutive frame 28 * 5 ms later, then
+    // the window for a 10 ms ECU: 3 * 10 + 40 = 70 ms. Measured from the
+    // last frame this would be capped at the 200 ms ATST time.
+    const uint32_t transfer = 10 + 1 + 27 * 5;
+    uint32_t t0 = bus.now;
+    const char *r = cmd("2102");
+    CHECK(ends_with(r, "\r\r>"));
+    CHECK_EQ(count_lines(r), 1 + 29 + 1);      // length line, frames, blank
+    uint32_t took = bus.now - t0;
+    CHECK(took >= transfer + 70 && took <= transfer + 75);
+
+    // A short request right after the long one is fast as well.
+    t0 = bus.now;
+    CHECK_STR(cmd("2180"), "61 80 01 \r\r>");
+    took = bus.now - t0;
+    CHECK(took >= 10 + 70 && took <= 10 + 75);
+}
+
+// Leaf Spy alternates between ECUs that answer at different speeds. The
+// fast one must not shrink the wait below what the slow one needs.
+static void adaptive_timing_per_request_id(void)
+{
+    vehicle_init(&bus, 500000, false);
+    sim_ecu_t *fast = sim_add_ecu(&bus, 0x79B, 0x7BB);
+    fast->delay_ms = 5;
+    sim_reply(fast, "2101", "610101");
+    sim_ecu_t *slow = sim_add_ecu(&bus, 0x797, 0x79A);
+    slow->delay_ms = 60;
+    sim_reply(slow, "2101", "610102");
+    start();
+    quiet();
+    cmd("ATSP6");
+
+    for (unsigned at = 1; at <= 2; at++) {
+        cmd(at == 1 ? "ATAT1" : "ATAT2");
+        for (unsigned i = 0; i < 4; i++) {
+            cmd("ATSH79B");
+            cmd("ATCRA7BB");
+            CHECK_STR(cmd("2101"), "61 01 01 \r\r>");
+            cmd("ATSH797");
+            cmd("ATCRA79A");
+            CHECK_STR(cmd("2101"), "61 01 02 \r\r>");
+        }
+    }
+    // The fast ECU's window did shrink.
+    cmd("ATSH79B");
+    cmd("ATCRA7BB");
+    uint32_t t0 = bus.now;
+    CHECK_STR(cmd("2101"), "61 01 01 \r\r>");
+    CHECK(bus.now - t0 <= 5 + 2 * 5 + 20 + 5);
+}
+
+// Raw mode (ATCAF0) with aggressive adaptive timing: frames of a long
+// answer that arrive further apart than the shrunken window must all be
+// printed, because a multi-frame message is still in progress.
+static void raw_mode_long_answer_with_slow_frames(void)
+{
+    vehicle_init(&bus, 500000, false);
+    sim_ecu_t *lbc = sim_add_ecu(&bus, 0x79B, 0x7BB);
+    lbc->delay_ms = 5;
+    lbc->cf_gap_ms = 40;                       // window is 2 * 5 + 20 = 30 ms
+    lbc->pad = 0xFF;
+    long_reply(lbc, "2102", "6102", 198);
+    start();
+    quiet();
+    cmd("ATSP6");
+    cmd("ATH1");
+    cmd("ATS0");
+    cmd("ATCAF0");
+    cmd("ATAT2");
+    cmd("ATSH79B");
+    cmd("ATFCSH79B");
+    cmd("ATFCSD300000");
+    cmd("ATFCSM1");
+    cmd("ATCRA7BB");
+
+    for (unsigned i = 0; i < 3; i++) {
+        const char *r = cmd("022102");
+        CHECK_EQ(count_lines(r), 29 + 1);      // every frame, then the blank line
+        CHECK(strstr(r, "7BB2C") != NULL);     // the 28th consecutive frame (SN 0xC)
+        CHECK(ends_with(r, "\r\r>"));
+    }
+    // Once the message is complete the short window applies again.
+    uint32_t t0 = bus.now;
+    cmd("022102");
+    CHECK(bus.now - t0 <= 5 + 1 + 27 * 40 + 30 + 5);
+}
+
 static void repeat_last_command(void)
 {
     setup(500000, false);
@@ -702,6 +825,9 @@ void run_elm_tests(void)
     RUN(response_count_and_timing);
     RUN(adaptive_timing_shortens_the_wait);
     RUN(adaptive_timing_recovers_from_a_missed_answer);
+    RUN(adaptive_timing_after_a_long_answer);
+    RUN(adaptive_timing_per_request_id);
+    RUN(raw_mode_long_answer_with_slow_frames);
     RUN(repeat_last_command);
     RUN(responses_off);
     RUN(variable_dlc);

@@ -110,6 +110,7 @@ typedef struct {
     isotp_message_t msg[ISOTP_MAX_RESPONSES];
     uint8_t  count;          // slots in use, complete or not
     uint16_t frames;         // response frames seen (all kinds)
+    uint32_t first_frame_ms; // time from request to the first response frame
     uint32_t last_frame_ms;  // time from request to the last response frame
 } isotp_result_t;
 
